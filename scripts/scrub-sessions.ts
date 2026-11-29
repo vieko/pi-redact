@@ -14,12 +14,16 @@
  *
  * Files that are open in a process or modified in the last N minutes are
  * skipped: pi appends to the live session file. Rewritten files keep their
- * mtime, so /resume ordering and session-audit windows do not move.
+ * atime and mtime, so /resume ordering and session-audit windows do not move.
+ *
+ * A line that is not JSON (a crash in the middle of an append cuts one) is
+ * scrubbed as text. A file that could not be rewritten is listed in `errors`
+ * and makes the exit code 1.
  */
 
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync, type BigIntStats } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { findVendorKeys } from "../src/detect.ts";
@@ -45,6 +49,8 @@ type KeyStats = { family: string; likelyFake: boolean; length: number; occurrenc
 
 const keys = new Map<string, KeyStats>();
 const errors: string[] = [];
+/** Files that hold a key and could not be rewritten; any of them makes the exit code 1. */
+let filesFailed = 0;
 let filesScanned = 0;
 let filesChanged = 0;
 let linesChanged = 0;
@@ -105,6 +111,99 @@ function scrubValue(value: unknown, path: string[], onHit: (v: string, family: s
 	return value;
 }
 
+/** One JSON string escape, as it stands in the raw text of a line. */
+const ESCAPE = /\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])/g;
+
+/**
+ * A line that is not JSON, read the way its strings would decode: each escape
+ * becomes its character, the rest stays. `at[i]` is where character `i` of
+ * `text` starts in `line`, so a match in `text` maps back to a span of `line`.
+ */
+function decodeEscapes(line: string): { text: string; at: Uint32Array } {
+	const at = new Uint32Array(line.length + 1);
+	const parts: string[] = [];
+	let from = 0;
+	let n = 0;
+	const plain = (to: number): void => {
+		parts.push(line.slice(from, to));
+		while (from < to) at[n++] = from++;
+	};
+	for (const m of line.matchAll(ESCAPE)) {
+		plain(m.index);
+		at[n++] = from;
+		parts.push(JSON.parse(`"${m[0]}"`) as string);
+		from += m[0].length;
+	}
+	plain(line.length);
+	at[n] = line.length;
+	return { text: parts.join(""), at };
+}
+
+/**
+ * Scrubs a line that is not JSON. There are no fields to walk, so the whole
+ * line is one text and every key in it is replaced, in a signed field too:
+ * pi cannot read the line back anyway. Keys are looked for in the decoded
+ * text, where a private key block has its real newlines and so gets the tag
+ * it has in a line that parses, and are replaced in the raw line.
+ */
+function scrubText(line: string, onHit: (v: string, family: string) => void): string {
+	const { text, at } = decodeEscapes(line);
+	const spans: { start: number; end: number; tag: string }[] = [];
+	const seen = new Set<string>();
+	for (const { value: v, family } of findVendorKeys(text).sort((a, b) => b.value.length - a.value.length)) {
+		if (seen.has(v)) continue;
+		seen.add(v);
+		let hit = false;
+		for (let i = text.indexOf(v); i >= 0; i = text.indexOf(v, i + v.length)) {
+			const start = at[i]!;
+			const end = at[i + v.length]!;
+			if (spans.some((s) => start < s.end && s.start < end)) continue;
+			spans.push({ start, end, tag: tagFor(v) });
+			hit = true;
+		}
+		if (hit) onHit(v, family);
+	}
+	let out = line;
+	for (const s of spans.sort((a, b) => b.start - a.start)) out = out.slice(0, s.start) + s.tag + out.slice(s.end);
+	return out;
+}
+
+function parses(line: string): boolean {
+	try {
+		JSON.parse(line);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Gives `path` the atime and mtime of `st`, to the nanosecond where the
+ * platform can. Node takes a time in seconds as a double, which for a date
+ * of today moves in steps of 238 ns, so that alone is only the nearest it
+ * can hold. `touch -d` takes all nine digits; when it is missing or does not
+ * get there, the nearest double stays.
+ */
+function keepTimes(path: string, st: BigIntStats): void {
+	const seconds = (ns: bigint): number => Number(ns / 1_000_000_000n) + Number(ns % 1_000_000_000n) / 1e9;
+	const stamp = (ns: bigint): string =>
+		new Date(Number(ns / 1_000_000n)).toISOString().replace(/\.\d+Z$/, `.${String(ns % 1_000_000_000n).padStart(9, "0")}Z`);
+	const nearest = (): void => utimesSync(path, seconds(st.atimeNs), seconds(st.mtimeNs));
+	const exact = (): boolean => {
+		const now = statSync(path, { bigint: true });
+		return now.atimeNs === st.atimeNs && now.mtimeNs === st.mtimeNs;
+	};
+	nearest();
+	if (exact()) return;
+	try {
+		execFileSync("touch", ["-c", "-a", "-d", stamp(st.atimeNs), "--", path], { stdio: "ignore" });
+		execFileSync("touch", ["-c", "-m", "-d", stamp(st.mtimeNs), "--", path], { stdio: "ignore" });
+	} catch {
+		// No touch here, or one that does not read this date.
+	}
+	if (!exact()) nearest();
+}
+
 function sessionFiles(dir: string): string[] {
 	const out: string[] = [];
 	for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -119,26 +218,40 @@ const open = openFiles();
 const now = Date.now();
 for (const file of sessionFiles(DIR)) {
 	filesScanned++;
-	const st = statSync(file);
+	const st = statSync(file, { bigint: true });
 	const raw = readFileSync(file, "utf8");
-	// Cheap gate: most files hold no vendor key at all.
-	if (findVendorKeys(raw).length === 0) continue;
+	// Cheap gate: most files hold no vendor key at all. In the raw text a
+	// newline is a `\n` escape, and a private key block cut before its END line
+	// is only known by its real newlines, so its marker passes the gate too and
+	// the lines below, which look at decoded text, decide.
+	if (findVendorKeys(raw).length === 0 && !raw.includes("PRIVATE KEY")) continue;
 	const lines = raw.split("\n");
 	let fileChanged = false;
-	const outLines = lines.map((line) => {
+	/** Lines that are not JSON, by index. */
+	const unparsed = new Set<number>();
+	const note = (v: string, family: string, ts: string, channel: string): void => {
+		const id = tagFor(v);
+		const k = keys.get(id) ?? { family, likelyFake: FAKE.test(v), length: v.length, occurrences: [] };
+		k.occurrences.push({ file, ts, channel });
+		keys.set(id, k);
+	};
+	const outLines = lines.map((line, i) => {
 		if (!line.trim()) return line;
 		let entry: any;
 		try {
 			entry = JSON.parse(line);
 		} catch {
-			return line;
+			unparsed.add(i);
+			const ts = /"timestamp":\s*"([^"\\]+)"/.exec(line)?.[1] ?? "";
+			const scrubbed = scrubText(line, (v, family) => note(v, family, ts, "unparseable line"));
+			if (scrubbed === line) return line;
+			fileChanged = true;
+			linesChanged++;
+			return scrubbed;
 		}
 		const ts = entry.timestamp ?? entry.message?.timestamp ?? "";
 		const scrubbed = scrubValue(entry, [], (v, family, path) => {
-			const id = tagFor(v);
-			const k = keys.get(id) ?? { family, likelyFake: FAKE.test(v), length: v.length, occurrences: [] };
-			k.occurrences.push({ file, ts: typeof ts === "number" ? new Date(ts).toISOString() : String(ts), channel: channelOf(entry, path) });
-			keys.set(id, k);
+			note(v, family, typeof ts === "number" ? new Date(ts).toISOString() : String(ts), channelOf(entry, path));
 		});
 		if (scrubbed === entry) return line;
 		fileChanged = true;
@@ -147,24 +260,39 @@ for (const file of sessionFiles(DIR)) {
 	});
 	if (!fileChanged) continue;
 	filesChanged++;
-	const live = open.has(file) || now - st.mtimeMs < RECENT_MS;
+	const live = open.has(file) || now - Number(st.mtimeMs) < RECENT_MS;
 	if (live) {
 		skipped.push(file);
 		continue;
 	}
 	if (!WRITE) continue;
 	const next = outLines.join("\n");
-	// Verify before swapping: same line count, every line still parses, no key left.
+	// Verify before swapping: same line count, a line that parsed still
+	// parses, and a line that did not still does not.
 	const check = next.split("\n");
-	if (check.length !== lines.length || check.some((l) => l.trim() && (() => { try { JSON.parse(l); return false; } catch { return true; } })())) {
+	if (check.length !== lines.length || check.some((l, i) => l.trim() !== "" && parses(l) === unparsed.has(i))) {
 		errors.push(`verify failed, left as is: ${file}`);
+		filesFailed++;
 		continue;
 	}
 	const tmp = `${file}.pi-redact-tmp`;
-	writeFileSync(tmp, next, { mode: st.mode });
-	const left = findVendorKeys(readFileSync(tmp, "utf8"));
-	renameSync(tmp, file);
-	utimesSync(file, st.atime, st.mtime);
+	let left: ReturnType<typeof findVendorKeys>;
+	try {
+		writeFileSync(tmp, next, { mode: Number(st.mode) });
+		left = findVendorKeys(readFileSync(tmp, "utf8"));
+		// The times go on before the swap, so the file never shows a new mtime.
+		keepTimes(tmp, st);
+		renameSync(tmp, file);
+	} catch (e) {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {
+			// Nothing of ours to remove.
+		}
+		errors.push(`write failed, left as is: ${file}: ${(e as NodeJS.ErrnoException).code ?? String(e)}`);
+		filesFailed++;
+		continue;
+	}
 	if (left.length > 0) errors.push(`${left.length} match(es) remain in signed fields or ids: ${file}`);
 }
 
@@ -207,3 +335,4 @@ else console.log(json);
 console.error(
 	`${report.mode}: ${filesScanned} files, ${filesChanged} with keys, ${linesChanged} lines, ${keys.size} distinct keys, ${skipped.length} live skipped, ${errors.length} errors`,
 );
+if (filesFailed > 0) process.exitCode = 1;

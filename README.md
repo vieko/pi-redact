@@ -42,7 +42,7 @@ node scripts/scrub-sessions.ts --report leaks.json           # dry run
 node scripts/scrub-sessions.ts --write --report leaks.json   # rewrite in place
 ```
 
-It trusts only vendor shapes and private key blocks, because rewritten history cannot be restored. Each key becomes `[REDACTED-SECRET-<sha256/8>]`, the same in every file. Signed fields are never touched, files open in a process or modified in the last 15 minutes are skipped, and rewritten files keep their mtime.
+It trusts only vendor shapes and private key blocks, because rewritten history cannot be restored. Each key becomes `[REDACTED-SECRET-<sha256/8>]`, the same in every file. Signed fields are never touched, files open in a process or modified in the last 15 minutes are skipped, and rewritten files keep their mtime and atime. A line that is not JSON, such as one cut by a crash in the middle of an append, has no fields to tell apart, so it is scrubbed whole, as text. A file that holds a key and could not be rewritten is listed under `errors` in the report, and the exit code is 1.
 
 ## Commands
 
