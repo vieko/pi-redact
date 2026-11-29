@@ -1,15 +1,16 @@
 // Contract for scripts/scrub-sessions.ts: it rewrites saved sessions in place
 // and old history cannot be restored, so what it touches and what it leaves
 // is pinned here. The script runs as a child process against a temporary
-// --dir. The one key-shaped value is generated at run time, new on each run,
+// --dir. The key-shaped values are generated at run time, new on each run,
 // so no key-shaped string sits in the repo.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync, type BigIntStats } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/scrub-sessions.ts", import.meta.url));
@@ -20,6 +21,12 @@ const PREFIX = "vck_";
 // Random on every run and never a real credential: the script only acts on a
 // vendor-shaped value, so the test has to make one. It opens nothing.
 const generatedTestKey = `${PREFIX}${randomBytes(24).toString("hex")}`;
+
+/** The first line of a private key file, put together here so the marker is not in the repo as one string. */
+const BEGIN = `-----BEGIN ${["OPENSSH", "PRIVATE", "KEY"].join(" ")}-----`;
+// What `head -3` shows of a private key file: the BEGIN line and two lines of
+// base64, no END line. Random on every run as well, and the key of nothing.
+const generatedCutBlock = [BEGIN, randomBytes(48).toString("base64"), randomBytes(48).toString("base64")].join("\n");
 
 const TAG = /\[REDACTED-SECRET-[0-9a-f]{8}\]/g;
 /** The placeholder the script writes for `value`: the first 8 hex of its sha256. */
@@ -91,19 +98,27 @@ function session(file: string, lines: string[], ageMin: number): string {
 }
 
 /**
- * Runs the script on `dir` with `--report`, and returns the parsed report.
- * HOME points into the sandbox, so a run can never reach real sessions.
+ * Runs the script on `dir` with `--report`, and returns its exit code and the
+ * parsed report. HOME points into the sandbox, so a run can never reach real
+ * sessions.
  */
-function scrub(root: string, dir: string, ...args: string[]): { report: Report; text: string; stderr: string } {
+function run(root: string, dir: string, ...args: string[]): { status: number | null; report: Report; text: string; stderr: string } {
 	const out = join(root, "report.json");
 	const r = spawnSync(process.execPath, [SCRIPT, "--dir", dir, "--report", out, ...args], {
 		cwd: REPO,
 		encoding: "utf8",
 		env: { ...process.env, HOME: root, USERPROFILE: root },
 	});
-	assert.equal(r.status, 0, r.stderr);
+	assert.ok(existsSync(out), `the report is written (exit code ${r.status})\n${r.stderr}`);
 	const text = readFileSync(out, "utf8");
-	return { report: JSON.parse(text) as Report, text, stderr: r.stderr };
+	return { status: r.status, report: JSON.parse(text) as Report, text, stderr: r.stderr };
+}
+
+/** `run`, for a run that must end with exit code 0. */
+function scrub(root: string, dir: string, ...args: string[]): { report: Report; text: string; stderr: string } {
+	const { status, ...rest } = run(root, dir, ...args);
+	assert.equal(status, 0, rest.stderr);
+	return rest;
 }
 
 test("a dry run changes no file, and its report counts the leak", (t) => {
@@ -239,4 +254,125 @@ test("the same key gets the same tag in every file", (t) => {
 	assert.equal(key.sessions, 2);
 	assert.deepEqual([...key.sessionFiles].sort(), [join("/other", "b.jsonl"), join("/project", "a.jsonl")]);
 	assert.ok(!text.includes(generatedTestKey), "the report never holds the key");
+});
+
+test("a line that is not JSON is scrubbed as text, and the rest of the file with it", (t) => {
+	const { root, dir, project } = sandbox(t);
+	// A crash in the middle of an append: the line stops inside its text.
+	const cut = toolResult(`tail\n${generatedTestKey}\nstill writing when the process died`).slice(0, -30);
+	assert.ok(cut.includes(generatedTestKey), "the key is in the part that was written");
+	assert.throws(() => JSON.parse(cut), "the cut line is not JSON");
+	const lines = [header(), toolResult(`first ${generatedTestKey}`), cut, toolResult("plain output")];
+	const file = session(join(project, "cut.jsonl"), lines, 120);
+	const before = statSync(file);
+
+	const { report, text, stderr } = scrub(root, dir, "--write", "--skip-recent-min", "0");
+
+	const after = readFileSync(file, "utf8");
+	assert.ok(!after.includes(generatedTestKey), "no key is left in the file");
+	const out = after.split("\n");
+	assert.equal(out.length, lines.length + 1, "same number of lines, trailing newline kept");
+	for (const i of [0, 3]) assert.equal(out[i], lines[i], `line ${i + 1} is byte for byte the same`);
+	const expected = JSON.parse(lines[1]!);
+	expected.message.content[0].text = `first ${tagOf(generatedTestKey)}`;
+	assert.deepEqual(JSON.parse(out[1]!), expected);
+	assert.equal(out[2], cut.replace(generatedTestKey, tagOf(generatedTestKey)), "only the key changed in the cut line, which is still cut");
+
+	assert.equal(statSync(file).mtimeMs, before.mtimeMs, "mtime is kept");
+	assert.deepEqual(readdirSync(project), ["cut.jsonl"], "no temp file is left behind");
+
+	assert.deepEqual(report.errors, []);
+	assert.equal(report.filesWithKeys, 1);
+	assert.equal(report.linesChanged, 2);
+	assert.equal(report.keys.length, 1);
+	const key = report.keys[0]!;
+	assert.equal(key.tag, tagOf(generatedTestKey));
+	assert.equal(key.occurrences, 2);
+	assert.equal(key.firstSeen, STAMP, "the cut line still gives its timestamp");
+	assert.deepEqual(key.channels, { [CHANNEL]: 1, "unparseable line": 1 });
+	assert.ok(!text.includes(generatedTestKey), "the report never holds the key");
+	assert.match(stderr, /^write: 1 files, 1 with keys, 2 lines, 1 distinct keys, 0 live skipped, 0 errors$/m);
+});
+
+test("a file that cannot be rewritten is left as it is, listed in errors, and makes the exit code 1", (t) => {
+	const { root, dir, project } = sandbox(t);
+	const blocked = session(join(project, "blocked.jsonl"), [header(), toolResult(`one ${generatedTestKey}`)], 120);
+	const fine = session(join(project, "fine.jsonl"), [header(), toolResult(`two ${generatedTestKey}`)], 120);
+	// The script writes the new text beside the file and renames it over. A folder in that place stops the write.
+	mkdirSync(`${blocked}.pi-redact-tmp`);
+	const before = readFileSync(blocked, "utf8");
+	const mtime = statSync(blocked).mtimeMs;
+
+	const { status, report, stderr } = run(root, dir, "--write", "--skip-recent-min", "0");
+
+	assert.equal(status, 1, stderr);
+	assert.equal(readFileSync(blocked, "utf8"), before, "the blocked file is byte for byte the same");
+	assert.equal(statSync(blocked).mtimeMs, mtime);
+	assert.deepEqual(readFileSync(fine, "utf8").match(TAG), [tagOf(generatedTestKey)], "the file beside it is rewritten");
+	assert.deepEqual(readdirSync(project).sort(), ["blocked.jsonl", "blocked.jsonl.pi-redact-tmp", "fine.jsonl"]);
+	assert.equal(report.errors.length, 1);
+	assert.ok(report.errors[0]!.startsWith(`write failed, left as is: ${blocked}`), report.errors[0]);
+	assert.equal(report.filesWithKeys, 2);
+	assert.match(stderr, /1 errors$/m);
+});
+
+test("--write keeps atime and mtime to the nanosecond", async (t) => {
+	const { root, dir, project } = sandbox(t);
+	const file = join(project, "leaky.jsonl");
+	const text = `${[header(), toolResult(`API_KEY=${generatedTestKey}`)].join("\n")}\n`;
+	// The time of a real write, not one set by hand: it has a part below the
+	// millisecond, and all nine digits, which a Date or a number of seconds
+	// cannot hold. Written twice, so atime and mtime are not the same either.
+	const write = async (): Promise<BigIntStats> => {
+		writeFileSync(file, "");
+		await sleep(5);
+		writeFileSync(file, text);
+		return statSync(file, { bigint: true });
+	};
+	let before = await write();
+	for (let i = 0; i < 20 && before.mtimeNs % 1_000_000n === 0n; i++) before = await write();
+	if (before.mtimeNs % 1_000_000n === 0n) return t.skip("this filesystem keeps no time below the millisecond");
+
+	const { report } = scrub(root, dir, "--write", "--skip-recent-min", "0");
+
+	const after = statSync(file, { bigint: true });
+	assert.equal(after.mtimeNs, before.mtimeNs, "mtime is kept to the nanosecond");
+	assert.equal(after.atimeNs, before.atimeNs, "atime is kept to the nanosecond");
+	assert.deepEqual(readFileSync(file, "utf8").match(TAG), [tagOf(generatedTestKey)], "the file was rewritten");
+	assert.deepEqual(report.errors, []);
+});
+
+test("a private key block cut before its END line is rewritten: alone in a file, beside another key, in a cut line", (t) => {
+	const { root, dir, project } = sandbox(t);
+	const shown = `$ head -3 id_key\n${generatedCutBlock}`;
+	const alone = session(join(project, "alone.jsonl"), [header(), toolResult(shown)], 120);
+	const beside = session(join(project, "beside.jsonl"), [header(), toolResult(shown), toolResult(`and ${generatedTestKey}`)], 120);
+	// The line stops right after its text, so the block ends where the line ends.
+	const cutLine = toolResult(shown).slice(0, -'"}]}}'.length);
+	assert.throws(() => JSON.parse(cutLine), "the cut line is not JSON");
+	const cut = session(join(project, "cut.jsonl"), [header(), cutLine], 120);
+
+	const { report, text } = scrub(root, dir, "--write", "--skip-recent-min", "0");
+
+	const tag = tagOf(generatedCutBlock);
+	const whole = JSON.parse(toolResult(shown));
+	whole.message.content[0].text = `$ head -3 id_key\n${tag}`;
+	for (const file of [alone, beside]) {
+		const out = readFileSync(file, "utf8").split("\n");
+		assert.equal(out[0], header());
+		assert.deepEqual(JSON.parse(out[1]!), whole, "only the block changed");
+	}
+	assert.deepEqual(readFileSync(beside, "utf8").match(TAG), [tag, tagOf(generatedTestKey)]);
+	assert.equal(readFileSync(cut, "utf8"), `${header()}\n${cutLine.slice(0, cutLine.indexOf(BEGIN))}${tag}\n`, "the same tag in the cut line");
+	for (const file of [alone, beside, cut]) assert.ok(!readFileSync(file, "utf8").includes(BEGIN), "no block is left in the file");
+
+	assert.equal(report.filesScanned, 3);
+	assert.equal(report.filesWithKeys, 3);
+	assert.equal(report.linesChanged, 4);
+	assert.deepEqual(report.errors, []);
+	const block = report.keys.find((k) => k.tag === tag)!;
+	assert.equal(block.family, "PRIVATE KEY");
+	assert.equal(block.occurrences, 3);
+	assert.equal(block.sessions, 3);
+	assert.ok(!text.includes(BEGIN), "the report never holds the block");
 });
