@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync, type BigIntStats } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, type BigIntStats } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -314,6 +314,93 @@ test("a file that cannot be rewritten is left as it is, listed in errors, and ma
 	assert.ok(report.errors[0]!.startsWith(`write failed, left as is: ${blocked}`), report.errors[0]);
 	assert.equal(report.filesWithKeys, 2);
 	assert.match(stderr, /1 errors$/m);
+});
+
+test("a line that is the JSON literal null is kept, and the file is still scrubbed", (t) => {
+	const { root, dir, project } = sandbox(t);
+	const lines = [header(), "null", toolResult(`after ${generatedTestKey}`), "42", "true"];
+	const file = session(join(project, "null.jsonl"), lines, 120);
+	const before = statSync(file);
+
+	const { report, text, stderr } = scrub(root, dir, "--write", "--skip-recent-min", "0");
+
+	const out = readFileSync(file, "utf8").split("\n");
+	assert.equal(out.length, lines.length + 1, "same number of lines, trailing newline kept");
+	for (const i of [0, 1, 3, 4]) assert.equal(out[i], lines[i], `line ${i + 1} is byte for byte the same`);
+	const expected = JSON.parse(lines[2]!);
+	expected.message.content[0].text = `after ${tagOf(generatedTestKey)}`;
+	assert.deepEqual(JSON.parse(out[2]!), expected, "the line after the null is scrubbed");
+
+	assert.equal(statSync(file).mtimeMs, before.mtimeMs, "mtime is kept");
+	assert.deepEqual(readdirSync(project), ["null.jsonl"], "no temp file is left behind");
+	assert.deepEqual(report.errors, []);
+	assert.equal(report.filesWithKeys, 1);
+	assert.equal(report.linesChanged, 1);
+	assert.deepEqual(report.keys.map((k) => [k.tag, k.occurrences]), [[tagOf(generatedTestKey), 1]]);
+	assert.ok(!text.includes(generatedTestKey), "the report never holds the key");
+	assert.match(stderr, /^write: 1 files, 1 with keys, 1 lines, 1 distinct keys, 0 live skipped, 0 errors$/m);
+});
+
+test("a JSON line that is not an object is scrubbed as text: a string, an array, a block cut at the end of a string", (t) => {
+	const { root, dir, project } = sandbox(t);
+	// Spacing and escapes pi would not write: a line scrubbed as text keeps them, a line written again from its value would not.
+	const string = `"pasted from https:\\/\\/host.invalid\\/x ${generatedTestKey}"`;
+	const array = `[ "one",  {"timestamp": "${STAMP}", "note": "${generatedTestKey}"} ]`;
+	// The block ends where its string ends, not where the line ends.
+	const block = `[ ${JSON.stringify(`$ head -3 id_key\n${generatedCutBlock}`)},  1 ]`;
+	for (const line of [string, array, block]) assert.doesNotThrow(() => JSON.parse(line), "the line is JSON");
+	const lines = [header(), string, array, block, toolResult("plain output")];
+	const file = session(join(project, "odd.jsonl"), lines, 120);
+
+	const { report, text } = scrub(root, dir, "--write", "--skip-recent-min", "0");
+
+	const key = tagOf(generatedTestKey);
+	const cut = tagOf(generatedCutBlock);
+	const out = readFileSync(file, "utf8").split("\n");
+	assert.equal(out.length, lines.length + 1, "same number of lines, trailing newline kept");
+	for (const i of [0, 4]) assert.equal(out[i], lines[i], `line ${i + 1} is byte for byte the same`);
+	assert.equal(out[1], string.replace(generatedTestKey, key), "only the key changed in the string");
+	assert.equal(out[2], array.replace(generatedTestKey, key), "only the key changed in the array");
+	assert.equal(out[3], `[ ${JSON.stringify(`$ head -3 id_key\n${cut}`)},  1 ]`, "the whole block changed, and nothing else");
+	for (const i of [1, 2, 3]) assert.doesNotThrow(() => JSON.parse(out[i]!), `line ${i + 1} is still JSON`);
+
+	assert.deepEqual(report.errors, []);
+	assert.equal(report.filesWithKeys, 1);
+	assert.equal(report.linesChanged, 3);
+	const byTag = new Map(report.keys.map((k) => [k.tag, k]));
+	assert.deepEqual([...byTag.keys()].sort(), [key, cut].sort());
+	assert.deepEqual(byTag.get(key)!.channels, { "line that is not an object": 2 });
+	assert.equal(byTag.get(key)!.lastSeen, STAMP, "a timestamp in the line is still read");
+	assert.deepEqual(byTag.get(cut)!.channels, { "line that is not an object": 1 });
+	assert.equal(byTag.get(cut)!.family, "PRIVATE KEY");
+	assert.ok(!text.includes(generatedTestKey) && !text.includes(BEGIN), "the report never holds a key");
+});
+
+test("a file that cannot be read is listed in errors and makes the exit code 1, and the other files are still scrubbed", (t) => {
+	const { root, dir, project } = sandbox(t);
+	// Two failures that do not depend on who runs the test (root reads a file
+	// of mode 000): a link to nothing fails at stat, a link to a folder at read.
+	const gone = join(project, "gone.jsonl");
+	symlinkSync(join(root, "nothing-here.jsonl"), gone);
+	const folder = join(project, "folder.jsonl");
+	mkdirSync(join(root, "a-folder"));
+	symlinkSync(join(root, "a-folder"), folder);
+	// Names that sort before and after the two, so the order of the scan does not matter.
+	const first = session(join(project, "a-first.jsonl"), [header(), toolResult(`one ${generatedTestKey}`)], 120);
+	const last = session(join(project, "z-last.jsonl"), [header(), toolResult(`two ${generatedTestKey}`)], 120);
+
+	const { status, report, text, stderr } = run(root, dir, "--write", "--skip-recent-min", "0");
+
+	assert.equal(status, 1, stderr);
+	for (const file of [first, last]) assert.deepEqual(readFileSync(file, "utf8").match(TAG), [tagOf(generatedTestKey)], "the readable file is rewritten");
+	assert.deepEqual(readdirSync(project).sort(), ["a-first.jsonl", "folder.jsonl", "gone.jsonl", "z-last.jsonl"], "nothing is added or removed");
+	assert.deepEqual([...report.errors].sort(), [`read failed, skipped: ${folder}: EISDIR`, `read failed, skipped: ${gone}: ENOENT`]);
+	assert.equal(report.filesScanned, 2, "only a file that was read counts as scanned");
+	assert.equal(report.filesWithKeys, 2);
+	assert.equal(report.linesChanged, 2);
+	assert.deepEqual(report.keys.map((k) => [k.tag, k.occurrences, k.sessions]), [[tagOf(generatedTestKey), 2, 2]]);
+	assert.ok(!text.includes(generatedTestKey), "the report never holds the key");
+	assert.match(stderr, /^write: 2 files, 2 with keys, 2 lines, 1 distinct keys, 0 live skipped, 2 errors$/m);
 });
 
 test("--write keeps atime and mtime to the nanosecond", async (t) => {

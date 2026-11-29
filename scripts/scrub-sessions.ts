@@ -17,8 +17,10 @@
  * atime and mtime, so /resume ordering and session-audit windows do not move.
  *
  * A line that is not JSON (a crash in the middle of an append cuts one) is
- * scrubbed as text. A file that could not be rewritten is listed in `errors`
- * and makes the exit code 1.
+ * scrubbed as text, and so is a line that is JSON but not an object (`null`,
+ * a number, a string, an array). A file that could not be read, or that holds
+ * a key and could not be rewritten, is listed in `errors` and makes the exit
+ * code 1; the run goes on with the other files.
  */
 
 import { createHash } from "node:crypto";
@@ -49,7 +51,7 @@ type KeyStats = { family: string; likelyFake: boolean; length: number; occurrenc
 
 const keys = new Map<string, KeyStats>();
 const errors: string[] = [];
-/** Files that hold a key and could not be rewritten; any of them makes the exit code 1. */
+/** Files that could not be read, or that hold a key and could not be rewritten; any of them makes the exit code 1. */
 let filesFailed = 0;
 let filesScanned = 0;
 let filesChanged = 0;
@@ -139,18 +141,29 @@ function decodeEscapes(line: string): { text: string; at: Uint32Array } {
 	return { text: parts.join(""), at };
 }
 
+/** Every string value inside a parsed line. */
+function stringsIn(value: unknown): string[] {
+	if (typeof value === "string") return [value];
+	if (Array.isArray(value)) return value.flatMap(stringsIn);
+	if (value && typeof value === "object") return Object.values(value).flatMap(stringsIn);
+	return [];
+}
+
 /**
- * Scrubs a line that is not JSON. There are no fields to walk, so the whole
- * line is one text and every key in it is replaced, in a signed field too:
- * pi cannot read the line back anyway. Keys are looked for in the decoded
- * text, where a private key block has its real newlines and so gets the tag
- * it has in a line that parses, and are replaced in the raw line.
+ * Scrubs a line that is not a session entry: not JSON, or JSON that is not
+ * an object. There are no fields to walk, so the whole line is one text and
+ * every key in it is replaced, in a signed field too: pi cannot read the line
+ * back anyway. Keys are looked for in the decoded text, where a private key
+ * block has its real newlines and so gets the tag it has in an entry, and are
+ * replaced in the raw line. `known` adds keys found some other way: when the
+ * line is JSON, the keys of each of its strings, since a block cut before its
+ * END line is only whole where its string ends, not where the line goes on.
  */
-function scrubText(line: string, onHit: (v: string, family: string) => void): string {
+function scrubText(line: string, known: ReturnType<typeof findVendorKeys>, onHit: (v: string, family: string) => void): string {
 	const { text, at } = decodeEscapes(line);
 	const spans: { start: number; end: number; tag: string }[] = [];
 	const seen = new Set<string>();
-	for (const { value: v, family } of findVendorKeys(text).sort((a, b) => b.value.length - a.value.length)) {
+	for (const { value: v, family } of [...findVendorKeys(text), ...known].sort((a, b) => b.value.length - a.value.length)) {
 		if (seen.has(v)) continue;
 		seen.add(v);
 		let hit = false;
@@ -217,9 +230,17 @@ function sessionFiles(dir: string): string[] {
 const open = openFiles();
 const now = Date.now();
 for (const file of sessionFiles(DIR)) {
+	let st: BigIntStats;
+	let raw: string;
+	try {
+		st = statSync(file, { bigint: true });
+		raw = readFileSync(file, "utf8");
+	} catch (e) {
+		errors.push(`read failed, skipped: ${file}: ${(e as NodeJS.ErrnoException).code ?? String(e)}`);
+		filesFailed++;
+		continue;
+	}
 	filesScanned++;
-	const st = statSync(file, { bigint: true });
-	const raw = readFileSync(file, "utf8");
 	// Cheap gate: most files hold no vendor key at all. In the raw text a
 	// newline is a `\n` escape, and a private key block cut before its END line
 	// is only known by its real newlines, so its marker passes the gate too and
@@ -238,12 +259,20 @@ for (const file of sessionFiles(DIR)) {
 	const outLines = lines.map((line, i) => {
 		if (!line.trim()) return line;
 		let entry: any;
+		let isJson = true;
 		try {
 			entry = JSON.parse(line);
 		} catch {
+			isJson = false;
 			unparsed.add(i);
+		}
+		// Only an object is a session entry. Anything else has no fields to
+		// walk: it is scrubbed as text and stays as it is otherwise.
+		if (!isJson || entry === null || typeof entry !== "object" || Array.isArray(entry)) {
 			const ts = /"timestamp":\s*"([^"\\]+)"/.exec(line)?.[1] ?? "";
-			const scrubbed = scrubText(line, (v, family) => note(v, family, ts, "unparseable line"));
+			const known = isJson ? stringsIn(entry).flatMap(findVendorKeys) : [];
+			const channel = isJson ? "line that is not an object" : "unparseable line";
+			const scrubbed = scrubText(line, known, (v, family) => note(v, family, ts, channel));
 			if (scrubbed === line) return line;
 			fileChanged = true;
 			linesChanged++;
