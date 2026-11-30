@@ -463,3 +463,33 @@ test("a private key block cut before its END line is rewritten: alone in a file,
 	assert.equal(block.sessions, 3);
 	assert.ok(!text.includes(BEGIN), "the report never holds the block");
 });
+
+// pi-redact#20: keys that stand alone, with no key name before them. Built
+// here from random bytes and digits, in the shape of the real thing.
+test("--write rewrites keys with no key name before them: Slack session tokens, an AWS session token, a 1Password Secret Key", (t) => {
+	const { root, dir, project } = sandbox(t);
+	const digits = (n: number): string => Array.from(randomBytes(n), (b) => b % 10).join("");
+	const upper = (n: number): string => Array.from(randomBytes(n), (b) => "ABCDEFGHJKLMNPQRSTVWXYZ23456789"[b % 31]).join("");
+	const keys: [family: string, value: string][] = [
+		["xox", `${"xox"}c-${digits(12)}-${digits(13)}-${digits(13)}-${randomBytes(32).toString("hex")}`],
+		["xoxd-", `${"xox"}d-${encodeURIComponent(randomBytes(94).toString("base64"))}`],
+		["F[wQ]oGZXIvYXdz|IQoJb3JpZ2luX2Vj", Buffer.concat([Buffer.from([0x17, 0x0a, 0x06]), Buffer.from("er/aws"), Buffer.from([0x10]), randomBytes(200)]).toString("base64")],
+		["A3-", ["A3", upper(6), upper(6), upper(5), upper(5), upper(5), upper(5)].join("-")],
+	];
+	const shown = (value: string): string => `I copied ${value} from the browser`;
+	const lines = [header(), ...keys.map(([, value]) => toolResult(shown(value)))];
+	const file = session(join(project, "bare.jsonl"), lines, 120);
+
+	const { report, text } = scrub(root, dir, "--write", "--skip-recent-min", "0");
+
+	const out = readFileSync(file, "utf8").split("\n");
+	assert.equal(out[0], header());
+	keys.forEach(([, value], i) => {
+		const expected = JSON.parse(toolResult(shown(tagOf(value))));
+		assert.deepEqual(JSON.parse(out[i + 1]!), expected, "only the key changed, and all of it");
+	});
+	assert.equal(report.linesChanged, keys.length);
+	assert.deepEqual(report.errors, []);
+	assert.deepEqual(report.keys.map((k) => [k.tag, k.family, k.length]).sort(), keys.map(([family, value]) => [tagOf(value), family, value.length]).sort());
+	for (const [, value] of keys) assert.ok(!text.includes(value), "the report never holds the key");
+});

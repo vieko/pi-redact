@@ -451,9 +451,20 @@ const VENDOR_SHAPES: readonly Shape[] = [
   { hint: 'sk-', re: word('sk-', '(?=[a-z_-]{0,200}[0-9A-Z])[A-Za-z0-9_-]{20,4096}') },
   { hint: /gh[pousr]_/, re: word('gh[pousr]_', '[A-Za-z0-9]{20,4096}') },
   { hint: 'github_pat_', re: word('github_pat_', '[A-Za-z0-9_]{20,4096}') },
-  { hint: 'xox', re: word('xox[baprse]-', '[A-Za-z0-9-]{10,4096}') },
+  // pi-redact: `c` added, the Slack session token a browser holds
+  // (`xoxc-<digits>-<digits>-<digits>-<64 hex>`). It has no upper case, so
+  // with no key name before it nothing else hid it.
+  { hint: 'xox', re: word('xox[baprsec]-', '[A-Za-z0-9-]{10,4096}') },
+  // pi-redact: `xoxd-`, the Slack session cookie that goes with it: base64,
+  // URL-encoded or not. Without `%` in the body it was cut at each escape.
+  { hint: 'xoxd-', re: word('xoxd-', '[A-Za-z0-9%+/=-]{20,4096}') },
   { hint: 'xapp-', re: word('xapp-', '[0-9]-[A-Za-z0-9-]{10,4096}') },
   { hint: /A[KS]IA/, re: word('A(?:KIA|SIA)', '[0-9A-Z]{16}(?![A-Za-z0-9])') },
+  // pi-redact: an AWS session token (STS, SSO, an instance role): one base64
+  // run that starts with a fixed header and decodes to binary. With no key
+  // name before it, parkMedia took a long one for media and left it. The
+  // header must start the base64 run: inside a run (media) it is not one.
+  { hint: /F[wQ]oGZXIvYXdz|IQoJb3JpZ2luX2Vj/, re: word('(?:F[wQ]oGZXIvYXdz|IQoJb3JpZ2luX2Vj)', '[A-Za-z0-9+/]{100,16384}={0,2}', 'A-Za-z0-9+/') },
   { hint: /[sr]k_(?:live|test)_/, re: word('[sr]k_(?:live|test)_', '[A-Za-z0-9]{16,4096}') },
   { hint: 'whsec_', re: word('whsec_', '[A-Za-z0-9]{16,4096}') },
   { hint: 'AIza', re: word('AIza', '[0-9A-Za-z_-]{30,4096}') },
@@ -514,6 +525,9 @@ const VENDOR_SHAPES: readonly Shape[] = [
   // An age identity (SOPS reads it from keys.txt) is upper case and digits.
   { hint: 'AGE-SECRET-KEY-1', re: word('AGE-SECRET-KEY-1', '[0-9A-Z]{58}') },
   { hint: 'AGE-PLUGIN-', re: word('AGE-PLUGIN-[A-Z0-9]{1,40}-1', '[0-9A-Z]{20,4096}') },
+  // pi-redact: a 1Password Secret Key: `A3-` and groups of 6, 6, 5, 5, 5, 5,
+  // upper case and digits only.
+  { hint: 'A3-', re: word('A3-', '[A-Z0-9]{6}-[A-Z0-9]{6}(?:-[A-Z0-9]{5}){4}(?![A-Za-z0-9_-])') },
   // Tokens that are not mixed case, so no entropy rule sees them alone.
   { hint: /NR(?:AK|II|JS|AA|RA)-/, re: word('NR(?:AK|II|JS|AA|RA)-', '[A-Za-z0-9_-]{27,40}') },
   { hint: 'dt0c01.', re: word(String.raw`dt0c01\.`, String.raw`[A-Z0-9]{24}\.[A-Z0-9]{64}`) },
@@ -536,7 +550,8 @@ const VENDOR_SHAPES: readonly Shape[] = [
 // `-` or `_` inside a key cannot leave the tail of the key on screen.
 const VENDOR = VENDOR_SHAPES.map((s) => ({ hint: s.hint, re: new RegExp(`(?:${s.re})[A-Za-z0-9_-]{0,4096}`, 'g') }))
 
-const GLUED = /(lin_api_(?=[A-Za-z0-9]{32})|vck_(?=[A-Za-z0-9]{40})|npm_(?=[A-Za-z0-9]{36}(?![A-Za-z0-9_]))|gh[pousr]_(?=[A-Za-z0-9]{36}(?![A-Za-z0-9_]))|sk-ant-(?=[A-Za-z0-9_-]{80})|xox[bp]-(?=[0-9]{6,}-))[A-Za-z0-9_-]{0,4096}/g
+// pi-redact: `xox[bp]-` became `xox[bcp]-`, for a glued Slack session token.
+const GLUED = /(lin_api_(?=[A-Za-z0-9]{32})|vck_(?=[A-Za-z0-9]{40})|npm_(?=[A-Za-z0-9]{36}(?![A-Za-z0-9_]))|gh[pousr]_(?=[A-Za-z0-9]{36}(?![A-Za-z0-9_]))|sk-ant-(?=[A-Za-z0-9_-]{80})|xox[bcp]-(?=[0-9]{6,}-))[A-Za-z0-9_-]{0,4096}/g
 
 // pi-redact: every vendor-shaped key and private key block in `text`, with
 // the shape's hint as its family. Nothing is minted; the history scan uses it
@@ -577,6 +592,15 @@ const PUTTY_PRIVATE = /(Private-Lines: \d+\r?\n)((?:[A-Za-z0-9+/=]{1,80}(?:\r?\n
 // quadratic on base64 JSON, where every row starts with `eyJ`.
 // pi-redact: two parts are enough, for a JWT cut after its payload.
 const DOTTED = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+/g
+// pi-redact: a JWE compact token with an empty key part (`alg: dir`):
+// `<header>..<iv>.<ciphertext>.<tag>`. DOTTED ends at the `..`, so the header
+// and the ciphertext were hidden apart and the IV and the tag stayed on
+// screen. Each part ends at a `.`, so the match is linear, and word() keeps
+// it to one starting point per run.
+const JWE_DIRECT = new RegExp(
+  word('eyJ', String.raw`[A-Za-z0-9_-]{8,4096}\.\.[A-Za-z0-9_-]{8,64}\.[A-Za-z0-9_-]{1,16384}\.[A-Za-z0-9_-]{8,128}(?![A-Za-z0-9_-])`, 'A-Za-z0-9_-'),
+  'g',
+)
 
 // The password inside a connection string: postgres://user:PASSWORD@host.
 // The user may be empty (redis://:pw@host), and the password may hold `/` or
@@ -1532,7 +1556,10 @@ export function scrubSecrets(text: string, cfg: Config): string {
     // pi-redact: JWTs first. A known value inside one (the standard HS256
     // header) would otherwise be hidden on its own and cut the JWT into
     // several placeholders, with short pieces left in the clear.
-    let out = text.includes('eyJ') ? text.replace(DOTTED, (m) => scrubJwtChain(m, cfg)) : text
+    // pi-redact: a JWE with an empty key part before that, whole, for the
+    // same reason: its header is the same in every token of one issuer.
+    const jwe = text.includes('eyJ') && text.includes('..') ? text.replace(JWE_DIRECT, (m) => (cfg.allow.has(m) ? m : mint('SECRET', m))) : text
+    let out = jwe.includes('eyJ') ? jwe.replace(DOTTED, (m) => scrubJwtChain(m, cfg)) : jwe // pi-redact: reads `jwe`, was `text`
     out = rehideKnown(out)
     out = parkOpaque(out)
     out = scrubKeyBlocks(out, cfg)
