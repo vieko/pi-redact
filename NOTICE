@@ -21,6 +21,9 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - with pii on, hide compressed IPv6 addresses (one `::`), and keep a mail
   address as an example only for a bare example word (john@, user@) or an
   example domain; mail.com and email.com are no longer example domains
+- keep MAC addresses, prose about a ".NET user", the value after a data key
+  or a word that only ends in "key" (`partition_key`, `monkey`), and a cache
+  key after a bare `key:` (`node-cache-Linux-x64-npm-<hex>`)
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)

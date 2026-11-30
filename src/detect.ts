@@ -750,6 +750,9 @@ const MYSQL_P =
   /(\b(?:mysql(?:dump|admin|import|sh|check|slap|binlog)?|mariadb(?:-dump|-admin)?)\b[^\n|;&]*?\s-p)(?!\$)([^\s`-][^\s`]{2,200})/g
 const PGPASS =
   /^((?:\*|[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):(?:\d{1,5}|\*):(?![0-9]+:)[A-Za-z0-9_$*.-]+:[A-Za-z0-9_$*.@-]+:)(?!\/\/)(\S{3,200})$/gm
+// pi-redact: six groups of two hex digits are a MAC address, not an IP
+// address and not a .pgpass line.
+const MAC = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/
 const NETRC =
   /((?:^|\n)[ \t]*(?:machine[ \t]+\S+|default)(?:\s+(?:login|account|port)[ \t]+\S+)*\s+password[ \t]+)(\S{3,200})(?=[ \t]*(?:\r?\n|$)|\s+(?:machine|default|login|account|macdef)\b)/g
 const GH_SECRET = /(\bgh[ \t]+secret[ \t]+set\b[^\n;&|]*?[ \t](?:-b|--body)(?:[ \t]+|=)(["']?))([^\s"']{3,400})(?=\2)/g
@@ -775,7 +778,8 @@ const CMD_PW_GATE = /sshpass|login|mongo|7z|sqlcmd|zip|redis-cli|valkey-cli|ldap
 const OPENSSL_PASS = /(-pass(?:in|out)?[ \t]+pass:)([^\s"']{3,200})/g
 const SMB_USER = /(\bsmbclient\b[^\n|;&]*?[ \t]-U[ \t]+["']?[^\s%"']+%)([^\s"']{3,200})/g
 const HTPASSWD = /(\bhtpasswd[ \t]+-[a-zA-Z]*b[a-zA-Z]*[ \t]+(?:-[a-zA-Z]+[ \t]+)*\S+[ \t]+\S+[ \t]+)(["']?)([^\s"']{3,200})\2/g
-const NET_USER = /(\bnet[ \t]+user[ \t]+(?:"[^"\n]{1,64}"|\S+)[ \t]+)(["']?)((?!\/)[^\s"'*]{3,200})\2/gi
+// pi-redact: not after a dot, so prose about a ".NET user" is left.
+const NET_USER = /((?<!\.)\bnet[ \t]+user[ \t]+(?:"[^"\n]{1,64}"|\S+)[ \t]+)(["']?)((?!\/)[^\s"'*]{3,200})\2/gi
 const RABBIT_USER = /(\brabbitmqctl[ \t]+(?:add_user|change_password)[ \t]+\S+[ \t]+)(["']?)([^\s"']{3,200})\2/g
 
 // Cookies: every value in a Cookie header, curl -b, or cookies.txt.
@@ -856,9 +860,17 @@ const SCAN = new RegExp(`(${SLASHED_SRC})|${CANDIDATE_SRC}`, 'g')
 const NAME_WORDS =
   'key|token|secret|password|passwd|pwd|credential|auth|bearer|private|signature|session|cookie|dsn|salt|nonce|otp|sess(?:ion)?[_-]?id|(?<![A-Za-z])sid|(?<![A-Za-z])sig|(?<![A-Za-z])pat(?![a-z])'
 const Q = String.raw`(?:\\{0,3}["'${'`'}]|&(?:quot|apos|#0*3[49]|#x0*2[27]);|\\u00(?:22|27))`
+// pi-redact: a name that ends in "key" does not always name a credential.
+// Before `:` or `=`, these do not lower the bar for the value:
+// - a data key: `partition_key`, `sortKey`, `cache-key`;
+// - an English word that only ends in "key": `monkey=`.
+const DATA_KEY = 'partition|sort|range|shard|row|cache|foreign'
+const KEY_WORD = 'monkey|donkey|turkey|hockey|jockey|whiskey|lackey|flunkey|hickey|mickey|smokey|pokey|hokey|malarkey|hotkey|turnkey|latchkey'
+const NOT_KEY_NAME = String.raw`(?<!(?<![A-Za-z])(?:${DATA_KEY})[_.-]?key)(?<!(?<![A-Za-z])(?:${KEY_WORD}))`
 const NAMED = new RegExp(
   '(?:' +
-    String.raw`(?:${NAME_WORDS})(?:(?<=key)[_-]?id)?(?:${Q}|\]|\s){0,6}[:=]{1,2}(?:${Q}|\s){0,4}\[?` +
+    // pi-redact: NOT_KEY_NAME added.
+    String.raw`(?:${NAME_WORDS})(?:(?<=key)[_-]?id)?${NOT_KEY_NAME}(?:${Q}|\]|\s){0,6}[:=]{1,2}(?:${Q}|\s){0,4}\[?` +
     String.raw`|(?:${NAME_WORDS})[\w-]{0,20}${Q}[ \t]*,[ \t]*${Q}` +
     String.raw`|\bbearer[ \t]+["']?` +
     String.raw`|authorization["']?[ \t]*[:=][ \t]*["']?(?:[A-Za-z][\w-]{0,31}[ \t]+)?` +
@@ -1016,6 +1028,19 @@ const SESSION_ID_NAME = new RegExp(String.raw`sess(?:ion)?[_-]?id(?:${Q}|\s){0,6
 // T and Z make the run mixed case, but it is a file name, not a key.
 const PI_SESSION_FILE = new RegExp(`^(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}(?:-[0-9]{3})?Z_${UUID}(?:\\.jsonl)?$`, 'i')
 
+// pi-redact: a bare `key` (`Cache restored from key: `, not `api_key:`) still
+// lowers the bar, but a cache key after it is kept: three or more words
+// joined by `-`, two of them letters only, then a hex run
+// (`node-cache-Linux-x64-npm-<64 hex>`). Under any other name, and for any
+// other value under a bare `key`, the name decides as before.
+const BARE_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_.-])key(?:${Q}|\]|\s){0,6}[:=]{1,2}(?:${Q}|\s){0,4}\[?$`, 'i')
+function isCacheKey(token: string): boolean {
+  const words = token.split('-')
+  const hash = words.pop()!
+  if (words.length < 3 || !/^[0-9a-f]{8,}$/i.test(hash)) return false
+  return words.every((w) => WORD_PART.test(w)) && words.filter((w) => LETTERS_ONLY.test(w)).length >= 2
+}
+
 function looksSecret(token: string, before: string, cfg: Config): boolean {
   if (token.startsWith('REDACTED-')) return false
   if (PI_SESSION_FILE.test(token)) return false
@@ -1026,6 +1051,7 @@ function looksSecret(token: string, before: string, cfg: Config): boolean {
   // a public id. Each `+` part has to be one, so base64 is still judged.
   if (token.includes('+') && token.split('+').every((p) => p === '' || WORD_PART.test(p) || isPublicId(p, named, cfg))) return false
   if (named && SESSION_UUID.test(token) && SESSION_ID_NAME.test(before)) return false
+  if (named && isCacheKey(token) && BARE_KEY.test(before)) return false // pi-redact: see BARE_KEY
   if (looksLikeName(token, named)) return false
 
   const h = entropy(token)
@@ -1165,7 +1191,8 @@ function scrubCommandLines(text: string, cfg: Config): string {
     out = out.replace(CLI_USERPASS, (m, head: string, v: string) => (DIGITS_ONLY.test(v) ? m : pairOut(cfg, head, v)))
   }
   if (/mysql|mariadb/.test(out)) out = out.replace(MYSQL_P, (_m, head: string, v: string) => pairOut(cfg, head, v))
-  if (out.includes(':')) out = out.replace(PGPASS, (_m, head: string, v: string) => pairOut(cfg, head, v))
+  // pi-redact: a MAC address alone on a line has the five fields of a .pgpass line.
+  if (out.includes(':')) out = out.replace(PGPASS, (m, head: string, v: string) => (MAC.test(m) ? m : pairOut(cfg, head, v)))
   if (out.includes('password')) out = out.replace(NETRC, (_m, head: string, v: string) => pairOut(cfg, head, v))
   if (out.includes('gh')) out = out.replace(GH_SECRET, (_m, head: string, _q: string, v: string) => pairOut(cfg, head, v))
   if (CMD_PW_GATE.test(out)) {
@@ -1191,7 +1218,7 @@ function scrubAssignments(text: string, cfg: Config): string {
   // A value whose name sits in a sibling field.
   const sibling = (head: string, name: string, v: string, tail = ''): string => {
     if (PW_NAME.test(name)) return value(head, name, v, tail)
-    if (KEY_NAME.test(name) && !/public|publishable/i.test(name) && looksSecret(v, 'key=', cfg)) return head + mint('SECRET', v) + tail
+    if (KEY_NAME.test(name) && !/public|publishable/i.test(name) && looksSecret(v, 'api_key=', cfg)) return head + mint('SECRET', v) + tail // pi-redact: was 'key=', which now reads as a bare key (BARE_KEY)
     return head + v + tail
   }
   if (/pass|secret|key|token|pw/i.test(out)) {
@@ -1256,7 +1283,8 @@ function scrubSqlInserts(text: string, cfg: Config): string {
           const v = text.slice(from, i)
           i++
           const kind = kinds[col]
-          if (kind && v.length >= 3 && !cfg.allow.has(v) && (kind === 'pw' ? !isStandIn(v) : looksSecret(v, 'key=', cfg))) ranges.push([from, from + v.length, kind === 'pw'])
+          // pi-redact: 'api_key=' was 'key=', which now reads as a bare key (BARE_KEY).
+          if (kind && v.length >= 3 && !cfg.allow.has(v) && (kind === 'pw' ? !isStandIn(v) : looksSecret(v, 'api_key=', cfg))) ranges.push([from, from + v.length, kind === 'pw'])
         } else {
           while (i < limit && text[i] !== ',' && text[i] !== ')') i++
         }
@@ -1685,6 +1713,7 @@ export function scrubPii(text: string, cfg: Config): string {
   })
   out = out.replace(IPV6, address => { // pi-redact: was `return out.replace(...)`
     if (cfg.allow.has(address)) return address
+    if (MAC.test(address)) return address // pi-redact: a full IPv6 address has eight groups
     const lower = address.toLowerCase()
     if (!cfg.privateIps && (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd'))) return address
     return mint('IP', address)
