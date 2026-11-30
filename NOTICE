@@ -13,6 +13,9 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - export hiddenByKey(): pairOut() and the password columns of an SQL INSERT
   record the placeholders they mint, so the host can count values hidden for
   a password-like key as their own family
+- with pii on, hide compressed IPv6 addresses (one `::`), and keep a mail
+  address as an example only for a bare example word (john@, user@) or an
+  example domain; mail.com and email.com are no longer example domains
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)
