@@ -451,9 +451,20 @@ const VENDOR_SHAPES: readonly Shape[] = [
   { hint: 'sk-', re: word('sk-', '(?=[a-z_-]{0,200}[0-9A-Z])[A-Za-z0-9_-]{20,4096}') },
   { hint: /gh[pousr]_/, re: word('gh[pousr]_', '[A-Za-z0-9]{20,4096}') },
   { hint: 'github_pat_', re: word('github_pat_', '[A-Za-z0-9_]{20,4096}') },
-  { hint: 'xox', re: word('xox[baprse]-', '[A-Za-z0-9-]{10,4096}') },
+  // pi-redact: `c` added, the Slack session token a browser holds
+  // (`xoxc-<digits>-<digits>-<digits>-<64 hex>`). It has no upper case, so
+  // with no key name before it nothing else hid it.
+  { hint: 'xox', re: word('xox[baprsec]-', '[A-Za-z0-9-]{10,4096}') },
+  // pi-redact: `xoxd-`, the Slack session cookie that goes with it: base64,
+  // URL-encoded or not. Without `%` in the body it was cut at each escape.
+  { hint: 'xoxd-', re: word('xoxd-', '[A-Za-z0-9%+/=-]{20,4096}') },
   { hint: 'xapp-', re: word('xapp-', '[0-9]-[A-Za-z0-9-]{10,4096}') },
   { hint: /A[KS]IA/, re: word('A(?:KIA|SIA)', '[0-9A-Z]{16}(?![A-Za-z0-9])') },
+  // pi-redact: an AWS session token (STS, SSO, an instance role): one base64
+  // run that starts with a fixed header and decodes to binary. With no key
+  // name before it, parkMedia took a long one for media and left it. The
+  // header must start the base64 run: inside a run (media) it is not one.
+  { hint: /F[wQ]oGZXIvYXdz|IQoJb3JpZ2luX2Vj/, re: word('(?:F[wQ]oGZXIvYXdz|IQoJb3JpZ2luX2Vj)', '[A-Za-z0-9+/]{100,16384}={0,2}', 'A-Za-z0-9+/') },
   { hint: /[sr]k_(?:live|test)_/, re: word('[sr]k_(?:live|test)_', '[A-Za-z0-9]{16,4096}') },
   { hint: 'whsec_', re: word('whsec_', '[A-Za-z0-9]{16,4096}') },
   { hint: 'AIza', re: word('AIza', '[0-9A-Za-z_-]{30,4096}') },
@@ -514,6 +525,9 @@ const VENDOR_SHAPES: readonly Shape[] = [
   // An age identity (SOPS reads it from keys.txt) is upper case and digits.
   { hint: 'AGE-SECRET-KEY-1', re: word('AGE-SECRET-KEY-1', '[0-9A-Z]{58}') },
   { hint: 'AGE-PLUGIN-', re: word('AGE-PLUGIN-[A-Z0-9]{1,40}-1', '[0-9A-Z]{20,4096}') },
+  // pi-redact: a 1Password Secret Key: `A3-` and groups of 6, 6, 5, 5, 5, 5,
+  // upper case and digits only.
+  { hint: 'A3-', re: word('A3-', '[A-Z0-9]{6}-[A-Z0-9]{6}(?:-[A-Z0-9]{5}){4}(?![A-Za-z0-9_-])') },
   // Tokens that are not mixed case, so no entropy rule sees them alone.
   { hint: /NR(?:AK|II|JS|AA|RA)-/, re: word('NR(?:AK|II|JS|AA|RA)-', '[A-Za-z0-9_-]{27,40}') },
   { hint: 'dt0c01.', re: word(String.raw`dt0c01\.`, String.raw`[A-Z0-9]{24}\.[A-Z0-9]{64}`) },
@@ -536,7 +550,8 @@ const VENDOR_SHAPES: readonly Shape[] = [
 // `-` or `_` inside a key cannot leave the tail of the key on screen.
 const VENDOR = VENDOR_SHAPES.map((s) => ({ hint: s.hint, re: new RegExp(`(?:${s.re})[A-Za-z0-9_-]{0,4096}`, 'g') }))
 
-const GLUED = /(lin_api_(?=[A-Za-z0-9]{32})|vck_(?=[A-Za-z0-9]{40})|npm_(?=[A-Za-z0-9]{36}(?![A-Za-z0-9_]))|gh[pousr]_(?=[A-Za-z0-9]{36}(?![A-Za-z0-9_]))|sk-ant-(?=[A-Za-z0-9_-]{80})|xox[bp]-(?=[0-9]{6,}-))[A-Za-z0-9_-]{0,4096}/g
+// pi-redact: `xox[bp]-` became `xox[bcp]-`, for a glued Slack session token.
+const GLUED = /(lin_api_(?=[A-Za-z0-9]{32})|vck_(?=[A-Za-z0-9]{40})|npm_(?=[A-Za-z0-9]{36}(?![A-Za-z0-9_]))|gh[pousr]_(?=[A-Za-z0-9]{36}(?![A-Za-z0-9_]))|sk-ant-(?=[A-Za-z0-9_-]{80})|xox[bcp]-(?=[0-9]{6,}-))[A-Za-z0-9_-]{0,4096}/g
 
 // pi-redact: every vendor-shaped key and private key block in `text`, with
 // the shape's hint as its family. Nothing is minted; the history scan uses it
@@ -577,6 +592,15 @@ const PUTTY_PRIVATE = /(Private-Lines: \d+\r?\n)((?:[A-Za-z0-9+/=]{1,80}(?:\r?\n
 // quadratic on base64 JSON, where every row starts with `eyJ`.
 // pi-redact: two parts are enough, for a JWT cut after its payload.
 const DOTTED = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+/g
+// pi-redact: a JWE compact token with an empty key part (`alg: dir`):
+// `<header>..<iv>.<ciphertext>.<tag>`. DOTTED ends at the `..`, so the header
+// and the ciphertext were hidden apart and the IV and the tag stayed on
+// screen. Each part ends at a `.`, so the match is linear, and word() keeps
+// it to one starting point per run.
+const JWE_DIRECT = new RegExp(
+  word('eyJ', String.raw`[A-Za-z0-9_-]{8,4096}\.\.[A-Za-z0-9_-]{8,64}\.[A-Za-z0-9_-]{1,16384}\.[A-Za-z0-9_-]{8,128}(?![A-Za-z0-9_-])`, 'A-Za-z0-9_-'),
+  'g',
+)
 
 // The password inside a connection string: postgres://user:PASSWORD@host.
 // The user may be empty (redis://:pw@host), and the password may hold `/` or
@@ -607,13 +631,30 @@ const SHORT_KEY = new RegExp(String.raw`(?:^|[_.-])${SHORT_PW}$`, 'i')
 // A short key (`pass:`) with a number or a short word after it is a count
 // or a status, not a password.
 const shortKeyStatus = (key: string, v: string): boolean => SHORT_KEY.test(key) && (/^[0-9]+$/.test(v) || /^[a-z]{1,8}$/.test(v))
+// pi-redact: the quote that ends a quoted value. A quote behind a backslash
+// escape is part of the value: `\"` in JSON, `\\\"` in JSON inside a JSON
+// string. An even run of backslashes before `"`, or a run of four before
+// `\"`, escapes nothing. So is a doubled `''` in single quotes (YAML, SQL,
+// PowerShell). Each test looks ahead for the quote first, so a run of
+// backslashes or quotes is walked back once.
+const QUOTE_END = String.raw`(?:(?=")(?<=(?<!\\)(?:\\\\)*)|(?='(?!'))(?<=(?<!')(?:'')*)(?<=(?<!\\)(?:\\\\)*)|(?=\\["'])(?<=(?<!\\)(?:\\{4})*))\4`
+// pi-redact: the key may be a PowerShell `$env:NAME` or a quoted index
+// (`os.environ["NAME"] =`), and the value ends at QUOTE_END. When the line
+// has no such quote (a shell `'...\'`), it ends at the first quote as before.
 const STRONG_QUOTED = new RegExp(
-  String.raw`((?:^|[\s{,;(\[])(\\?["']?)((?:[A-Za-z0-9._-]*[_.-]|pg)?${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})\2[ \t]*[:=][ \t]*)(\\?["'])([^\n]{3,200}?)\4`,
+  String.raw`((?:^|[\s{,;(\[])(?:\$env:)?(\\?["']?)((?:[A-Za-z0-9._-]*[_.-]|pg)?${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})\2(?:(?<=["'])\])?[ \t]*[:=][ \t]*)(\\?["'])([^\n]{3,200}?(?=${QUOTE_END})|[^\n]{3,200}?)\4`,
   'gim',
 )
 // A YAML list item (`- password: x`, compose `- DB_PASS=x`) counts too.
 const STRONG_LINE = new RegExp(
   String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})[ \t]*$`,
+  'gim',
+)
+// pi-redact: the same keys later on a line, as an item of a `,` or `;` list
+// (`user: deploy, password: x`). The value is one word that ends the line or
+// the item; a bracket that closes the list is not part of it.
+const LIST_PASSWORD = new RegExp(
+  String.raw`([,;][ \t]*([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*:[ \t]*)([^\s"'#;,][^\s"';,]{2,199}?)(?=([)}\]]{0,8})[ \t]*(?:([,;])|\r?$))`,
   'gim',
 )
 // `DB_PASS=`: upper case with a separator only, so prose `Pass:` is left.
@@ -700,8 +741,9 @@ function isStandIn(v: string): boolean {
 
 // Credentials on a command line: `--password x`, `curl -u user:pw`,
 // `mysql -pPW`, a .pgpass line, a .netrc entry, `gh secret set --body`.
+// pi-redact: `--passphrase` (gpg), `-storepass` and `-keypass` (keytool).
 const CLI_FLAG =
-  /((?:^|\s)--?(?:password|passwd|pass|api-key|apikey|api_key|token|client-secret|auth-token|access-token)(?:=|[ \t]+)(["']?))(?![$<{%])([^\s"'=-][^\s"']{2,200})\2/g
+  /((?:^|\s)--?(?:password|passwd|pass|passphrase|storepass|keypass|api-key|apikey|api_key|token|client-secret|auth-token|access-token)(?:=|[ \t]+)(["']?))(?![$<{%])([^\s"'=-][^\s"']{2,200})\2/g
 const CLI_USERPASS =
   /(\b(?:curl|wget|http|https|xh|httpie|lftp|ftp)\b[^\n|;&]*?\s(?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)["']?[^\s:"'$]+:)(?!\$)([^\s"'`]{3,200})/g
 const MYSQL_P =
@@ -720,11 +762,14 @@ const CMD_PW_TOOLS: [cmd: string, flag: string][] = [
   [String.raw`sqlcmd|zip`, String.raw`-P[ \t]+`],
   [String.raw`redis-cli|valkey-cli`, String.raw`-a[ \t]+`],
   [String.raw`ldap[a-z]+`, String.raw`-w[ \t]+`],
+  // pi-redact: the new passphrase of `ssh-keygen -N`.
+  ['ssh-keygen', String.raw`-N[ \t]+`],
 ]
 const CMD_PW = CMD_PW_TOOLS.map(
   ([cmd, flag]) => new RegExp(String.raw`(\b(?:${cmd})\b[^\n|;&]*?[ \t]${flag}(["']?))(?![$-])([^\s"']{3,200})\2`, 'g'),
 )
-const CMD_PW_GATE = /sshpass|login|mongo|7z|sqlcmd|zip|redis-cli|valkey-cli|ldap/
+// pi-redact: ssh-keygen added.
+const CMD_PW_GATE = /sshpass|login|mongo|7z|sqlcmd|zip|redis-cli|valkey-cli|ldap|ssh-keygen/
 // `openssl ... -passout pass:PW`, `smbclient -U user%PW`, `htpasswd -b file
 // user PW`, `rabbitmqctl add_user user PW`.
 const OPENSSL_PASS = /(-pass(?:in|out)?[ \t]+pass:)([^\s"']{3,200})/g
@@ -1109,7 +1154,8 @@ function urlParamSecret(raw: string, cfg: Config): boolean {
 
 function scrubCommandLines(text: string, cfg: Config): string {
   let out = text
-  if (/-(?:pass|api|token|client|auth|access)/.test(out)) {
+  // pi-redact: storepass and keypass added.
+  if (/-(?:pass|api|token|client|auth|access|storepass|keypass)/.test(out)) {
     out = out.replace(CLI_FLAG, (m, head: string, quote: string, v: string) => {
       if (/^[A-Z][A-Z0-9_]*$/.test(v) || /^[A-Za-z_]+=/.test(v) || /^[A-Za-z]+(?:[-_][A-Za-z]+)+$/.test(v)) return m
       return pairOut(cfg, head, v, quote)
@@ -1152,6 +1198,11 @@ function scrubAssignments(text: string, cfg: Config): string {
     out = out.replace(STRONG_QUOTED, (_m, head: string, _q: string, key: string, quote: string, v: string) => value(head + quote, key, v, quote))
     out = out.replace(APP_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
     out = out.replace(STRONG_LINE, (_m, head: string, key: string, v: string) => value(head, key, v))
+    // pi-redact: a name before `,`, `;` or a closing bracket is code
+    // (`{ user: u, password: pw }`), as `password: pw,` is on a line.
+    out = out.replace(LIST_PASSWORD, (m, head: string, key: string, v: string, close: string, sep?: string) =>
+      (close || sep) && /^[A-Za-z_$][\w$.]*$/.test(v) ? m : value(head, key, v),
+    )
     out = out.replace(ENV_PASS, (_m, head: string, _k: string, v: string) => value(head, '', v))
     out = out.replace(BLOCK_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
     out = out.replace(KV_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
@@ -1532,7 +1583,10 @@ export function scrubSecrets(text: string, cfg: Config): string {
     // pi-redact: JWTs first. A known value inside one (the standard HS256
     // header) would otherwise be hidden on its own and cut the JWT into
     // several placeholders, with short pieces left in the clear.
-    let out = text.includes('eyJ') ? text.replace(DOTTED, (m) => scrubJwtChain(m, cfg)) : text
+    // pi-redact: a JWE with an empty key part before that, whole, for the
+    // same reason: its header is the same in every token of one issuer.
+    const jwe = text.includes('eyJ') && text.includes('..') ? text.replace(JWE_DIRECT, (m) => (cfg.allow.has(m) ? m : mint('SECRET', m))) : text
+    let out = jwe.includes('eyJ') ? jwe.replace(DOTTED, (m) => scrubJwtChain(m, cfg)) : jwe // pi-redact: reads `jwe`, was `text`
     out = rehideKnown(out)
     out = parkOpaque(out)
     out = scrubKeyBlocks(out, cfg)
