@@ -14,6 +14,10 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
   record the placeholders they mint, so the host can count values hidden for
   a password-like key as their own family
 - hide keyless Slack xoxc-/xoxd-, AWS session, JWE (empty key) and 1Password keys
+- hide four more password forms (#20): `key: value` after a `,` or `;` on a
+  line; `$env:NAME = "..."` and `["NAME"] = "..."`; the flags `--passphrase`,
+  `-storepass`, `-keypass` and `ssh-keygen -N`; a quoted value that holds an
+  escaped quote (`\"`, or `''` in single quotes)
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)
