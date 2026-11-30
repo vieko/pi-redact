@@ -82,3 +82,5 @@ The vendored timing cases in `test/detect.vendor.mts` (8 MB inputs, "password li
 ```
 REDACT_PERF_LIMIT_MS=10000 npm run check
 ```
+
+Drill line (remove me).
