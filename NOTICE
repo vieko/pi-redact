@@ -13,8 +13,9 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - export hiddenByKey(): pairOut() and the password columns of an SQL INSERT
   record the placeholders they mint, so the host can count values hidden for
   a password-like key as their own family
-- keep MAC addresses, prose about a ".NET user", and the value after a name
-  that only ends in "key" (a bare `key`, `partition_key`, `monkey`)
+- keep MAC addresses, prose about a ".NET user", the value after a data key
+  or a word that only ends in "key" (`partition_key`, `monkey`), and a cache
+  key after a bare `key:` (`node-cache-Linux-x64-npm-<hex>`)
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)

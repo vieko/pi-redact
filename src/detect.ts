@@ -816,20 +816,12 @@ const NAME_WORDS =
   'key|token|secret|password|passwd|pwd|credential|auth|bearer|private|signature|session|cookie|dsn|salt|nonce|otp|sess(?:ion)?[_-]?id|(?<![A-Za-z])sid|(?<![A-Za-z])sig|(?<![A-Za-z])pat(?![a-z])'
 const Q = String.raw`(?:\\{0,3}["'${'`'}]|&(?:quot|apos|#0*3[49]|#x0*2[27]);|\\u00(?:22|27))`
 // pi-redact: a name that ends in "key" does not always name a credential.
-// Before `:` or `=`, these no longer lower the bar for the value:
-// - a bare `key` (`from key: <cache key>`, `<Row key="...">`). `api_key`,
-//   `apiKey`, `x-api-key` and `api.key` are not bare, and neither is a
-//   `key` after a word that says what kind (`API key: ...`) or after
-//   `Authorization:`;
+// Before `:` or `=`, these do not lower the bar for the value:
 // - a data key: `partition_key`, `sortKey`, `cache-key`;
 // - an English word that only ends in "key": `monkey=`.
-const KEY_KIND = 'api|secret|access|private|auth|app|application|client|consumer|account|service|master|license|encryption|signing'
 const DATA_KEY = 'partition|sort|range|shard|row|cache|foreign'
 const KEY_WORD = 'monkey|donkey|turkey|hockey|jockey|whiskey|lackey|flunkey|hickey|mickey|smokey|pokey|hokey|malarkey|hotkey|turnkey|latchkey'
-const NOT_KEY_NAME =
-  String.raw`(?<!(?<![A-Za-z0-9_.-]|\b(?:${KEY_KIND})[ \t]+|\bauthorization["']?[ \t]*[:=][ \t]*)key)` +
-  String.raw`(?<!(?<![A-Za-z])(?:${DATA_KEY})[_.-]?key)` +
-  String.raw`(?<!(?<![A-Za-z])(?:${KEY_WORD}))`
+const NOT_KEY_NAME = String.raw`(?<!(?<![A-Za-z])(?:${DATA_KEY})[_.-]?key)(?<!(?<![A-Za-z])(?:${KEY_WORD}))`
 const NAMED = new RegExp(
   '(?:' +
     // pi-redact: NOT_KEY_NAME added.
@@ -991,6 +983,19 @@ const SESSION_ID_NAME = new RegExp(String.raw`sess(?:ion)?[_-]?id(?:${Q}|\s){0,6
 // T and Z make the run mixed case, but it is a file name, not a key.
 const PI_SESSION_FILE = new RegExp(`^(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}(?:-[0-9]{3})?Z_${UUID}(?:\\.jsonl)?$`, 'i')
 
+// pi-redact: a bare `key` (`Cache restored from key: `, not `api_key:`) still
+// lowers the bar, but a cache key after it is kept: three or more words
+// joined by `-`, two of them letters only, then a hex run
+// (`node-cache-Linux-x64-npm-<64 hex>`). Under any other name, and for any
+// other value under a bare `key`, the name decides as before.
+const BARE_KEY = new RegExp(String.raw`(?<![A-Za-z0-9_.-])key(?:${Q}|\]|\s){0,6}[:=]{1,2}(?:${Q}|\s){0,4}\[?$`, 'i')
+function isCacheKey(token: string): boolean {
+  const words = token.split('-')
+  const hash = words.pop()!
+  if (words.length < 3 || !/^[0-9a-f]{8,}$/i.test(hash)) return false
+  return words.every((w) => WORD_PART.test(w)) && words.filter((w) => LETTERS_ONLY.test(w)).length >= 2
+}
+
 function looksSecret(token: string, before: string, cfg: Config): boolean {
   if (token.startsWith('REDACTED-')) return false
   if (PI_SESSION_FILE.test(token)) return false
@@ -1001,6 +1006,7 @@ function looksSecret(token: string, before: string, cfg: Config): boolean {
   // a public id. Each `+` part has to be one, so base64 is still judged.
   if (token.includes('+') && token.split('+').every((p) => p === '' || WORD_PART.test(p) || isPublicId(p, named, cfg))) return false
   if (named && SESSION_UUID.test(token) && SESSION_ID_NAME.test(before)) return false
+  if (named && isCacheKey(token) && BARE_KEY.test(before)) return false // pi-redact: see BARE_KEY
   if (looksLikeName(token, named)) return false
 
   const h = entropy(token)
@@ -1166,7 +1172,7 @@ function scrubAssignments(text: string, cfg: Config): string {
   // A value whose name sits in a sibling field.
   const sibling = (head: string, name: string, v: string, tail = ''): string => {
     if (PW_NAME.test(name)) return value(head, name, v, tail)
-    if (KEY_NAME.test(name) && !/public|publishable/i.test(name) && looksSecret(v, 'api_key=', cfg)) return head + mint('SECRET', v) + tail // pi-redact: was 'key=', which is now a bare key
+    if (KEY_NAME.test(name) && !/public|publishable/i.test(name) && looksSecret(v, 'api_key=', cfg)) return head + mint('SECRET', v) + tail // pi-redact: was 'key=', which now reads as a bare key (BARE_KEY)
     return head + v + tail
   }
   if (/pass|secret|key|token|pw/i.test(out)) {
@@ -1226,7 +1232,7 @@ function scrubSqlInserts(text: string, cfg: Config): string {
           const v = text.slice(from, i)
           i++
           const kind = kinds[col]
-          // pi-redact: 'api_key=' was 'key=', which is now a bare key.
+          // pi-redact: 'api_key=' was 'key=', which now reads as a bare key (BARE_KEY).
           if (kind && v.length >= 3 && !cfg.allow.has(v) && (kind === 'pw' ? !isStandIn(v) : looksSecret(v, 'api_key=', cfg))) ranges.push([from, from + v.length, kind === 'pw'])
         } else {
           while (i < limit && text[i] !== ',' && text[i] !== ')') i++

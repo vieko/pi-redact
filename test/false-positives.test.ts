@@ -1,7 +1,7 @@
 // pi-redact#20, the three kinds of normal text that were hidden: a MAC
 // address (as an IP, with `pii: true`), the word after ".NET user" in prose
 // (as a `net user` password), and the value after a name that only ends in
-// "key" (a cache key, a row key, `monkey=`). Each case has a kept side and a
+// "key" (a cache key, `partition_key`, `monkey=`). Each case has a kept side and a
 // hidden side. Values are built at run time from a fixed generator, one per
 // case: a value hidden once is rightly hidden again wherever it turns up.
 import assert from "node:assert/strict";
@@ -21,8 +21,14 @@ const pick = (abc: string, n: number): string => {
 // Hex is only hidden beside a key's name, so it shows whether a name counts.
 // The fixed head keeps a digit and a letter in every value.
 const hex = (n: number) => `0a${pick("0123456789abcdef", n - 2)}`;
-// 16 lowercase letters and digits: too short and too plain without a name.
-const short = () => `q7${pick("abcdefghijkmnpqrstuvwxyz23456789", 14)}`;
+// 16 lowercase letters and digits, each used once: too short and too plain
+// without a name, and varied enough to be hidden with one.
+const short = () => {
+	const abc = [..."abcdefghijkmnpqrstuvwxyz23456789"];
+	let s = "q7";
+	while (s.length < 16) s += abc.splice(Number(pick("0123456789", 3)) % abc.length, 1)[0];
+	return s;
+};
 // Upper, lower and digits, 40 long: hidden with or without a name.
 const mixed = () => `Zq7${pick("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz0123456789", 37)}`;
 // A password in the shape people type: a word, digits, a symbol.
@@ -114,19 +120,38 @@ test("the net user command still hides the password", () => {
 
 // ------------------------------------------------- names that end in "key"
 
-test("a cache key after `key:` is kept", () => {
+test("a cache key after a bare `key:` is kept", () => {
 	kept(`Cache restored from key: node-cache-Linux-x64-npm-${hex(64)}`);
-	kept(`Cache saved with key: ${hex(64)}`);
+	kept(`Cache saved with key: setup-python-Linux-pip-${hex(64)}`);
+	kept(`key: node-cache-Linux-x64-npm-${hex(64)}`);
+	// A data key does not lower the bar at all.
 	kept(`cache-key: ${hex(32)}`);
 	kept(`cache_key = "${short()}"`);
 });
 
-test("a bare key does not lower the bar", () => {
-	kept(`<Row key="${hex(32)}">`);
-	kept(`<Row key="${short()}">`);
-	kept(`key: ${hex(32)}`);
-	kept(`key=${short()}`);
-	kept(`{ "key": "${hex(40)}", "label": "first" }`);
+test("a bare key still lowers the bar", () => {
+	for (const name of ["KEY=", "key: ", "key=", "api:\n  key: ", '{ "key": "', "Cache saved with key: ", "API key: ", "Authorization: key="]) {
+		for (const value of [hex(32), short()]) hidden(`${name}${value}`, value);
+	}
+});
+
+test("only the cache key shape is kept after a bare key", () => {
+	const values = [
+		// Two words, then hex: `live-secret-<hex>` is a key.
+		`live-secret-${hex(32)}`,
+		// Three words, one of them letters only.
+		`x64-v2-npm-${hex(32)}`,
+		// The tail is not hex.
+		`node-cache-Linux-${short()}`,
+		// Words joined by `_`.
+		`node_cache_Linux_${hex(32)}`,
+	];
+	for (const value of values) hidden(`key: ${value}`, value);
+	// The same shape under a real key name is hidden.
+	for (const name of ["api_key=", "secret_key: ", "x-api-key: "]) {
+		const value = `node-cache-Linux-x64-npm-${hex(64)}`;
+		hidden(`${name}${value}`, value);
+	}
 });
 
 test("a data key or a word that ends in key does not lower the bar", () => {
@@ -140,16 +165,9 @@ test("a data key or a word that ends in key does not lower the bar", () => {
 });
 
 test("a real key name still lowers the bar", () => {
-	const names = ["api_key=", "API_KEY=", "secret_key: ", 'access_key = "', "private_key=", 'apiKey: "', "apikey=", "x-api-key: ", "X-Api-Key: ", '"api_key": "', "aws_secret_access_key = ", "stripe.api.key=", "encryption_key=", "monkey_api_key="];
+	const names = ["api_key=", "API_KEY=", "secret_key: ", 'access_key = "', "private_key=", 'apiKey: "', "apikey=", "x-api-key: ", "X-Api-Key: ", '"api_key": "', "aws_secret_access_key = ", "stripe.api.key=", "encryption_key=", "signing_key: ", "ssh-key: ", "mykey=", "monkey_api_key="];
 	for (const name of names) {
 		for (const value of [hex(32), short()]) hidden(`${name}${value}`, value);
-	}
-});
-
-test("a key after a word that says its kind, or after Authorization, still lowers the bar", () => {
-	for (const name of ["API key: ", "Your secret key = ", "Access Key: ", "Authorization: key="]) {
-		const value = hex(32);
-		hidden(`${name}${value}`, value);
 	}
 });
 
