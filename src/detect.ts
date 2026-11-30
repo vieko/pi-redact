@@ -1616,10 +1616,14 @@ const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]
 
 // Addresses that only ever stand in for a real one: form placeholders, docs
 // and test fixtures. Hiding them is noise.
+// pi-redact: mail.com and email.com are real mail providers, so they are
+// no longer on this list.
 const EXAMPLE_DOMAIN =
-  /@(?:example\.(?:com|org|net)|examples?\.[a-z]+|test|invalid|localhost|acme\.com|(?:your)?domain\.com|company\.com|email\.com|mail\.com|foo\.com|bar\.com|sample\.com|placeholder\.[a-z]+)$/i
+  /@(?:example\.(?:com|org|net)|examples?\.[a-z]+|test|invalid|localhost|acme\.com|(?:your)?domain\.com|company\.com|foo\.com|bar\.com|sample\.com|placeholder\.[a-z]+)$/i
+// pi-redact: the bare word only. With a free suffix after it, a real address
+// that starts with one of these (john.whitfield@, bobby@) passed as an example.
 const EXAMPLE_LOCAL =
-  /^(?:you|your|user|username|name|email|someone|test|example|placeholder|first\.last|jane|john|alice|bob|teammate|colleague|member|admin)(?:[.+_-]?[a-z0-9]{0,12})?@/i
+  /^(?:you|your|user|username|name|email|someone|test|example|placeholder|first\.last|jane|john|alice|bob|teammate|colleague|member|admin)@/i
 
 function allowedEmail(address: string, cfg: Config): boolean {
   const low = address.toLowerCase()
@@ -1635,6 +1639,25 @@ function allowedEmail(address: string, cfg: Config): boolean {
 const OCTET = '(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
 const IPV4 = new RegExp('(?<![0-9.])(?:' + OCTET + '\\.){3}' + OCTET + '(?![0-9.])', 'g')
 const IPV6 = /(?<![0-9A-Za-z:])(?:[0-9A-Fa-f]{1,4}:){4,7}[0-9A-Fa-f]{1,4}(?![0-9A-Za-z:])/g
+// pi-redact: the compressed form, one `::` with up to seven groups around it
+// (`2606:4700:4700::1111`, `fe80::1`). IPV6 above only takes the full form.
+// It may not touch a letter, a digit or a colon, so `std::vector` and
+// `a::b::c` never match, and it stops short of a dotted IPv4 tail, which
+// IPV4 handles.
+const IPV6_SHORT =
+  /(?<![0-9A-Za-z:])(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?(?![0-9A-Za-z:]|\.[0-9])/g
+
+// pi-redact: a `::` run is also a slice (`a[1::2]`), a cast (`1::int`), a
+// list (`1::[]`) or a scope (`ace::bad`). An address has a digit and at most
+// seven groups; with fewer than three groups it must open with a four-digit
+// group (`fe80::1`, `2600::`), as global, link-local, unique-local and
+// multicast addresses do, or be `::1`.
+function isShortV6(address: string): boolean {
+  if (address === '::1') return true
+  const groups = address.split(':').filter(Boolean)
+  if (groups.length === 0 || groups.length > 7 || !/[0-9]/.test(address)) return false
+  return groups.length >= 3 || /^[0-9A-Fa-f]{4}:/.test(address)
+}
 
 function isPrivateV4(ip: string): boolean {
   const parts = ip.split('.').map(Number)
@@ -1660,10 +1683,19 @@ export function scrubPii(text: string, cfg: Config): string {
     if (cfg.allow.has(address) || (!cfg.privateIps && isPrivateV4(address))) return address
     return mint('IP', address)
   })
-  return out.replace(IPV6, address => {
+  out = out.replace(IPV6, address => { // pi-redact: was `return out.replace(...)`
     if (cfg.allow.has(address)) return address
     const lower = address.toLowerCase()
     if (!cfg.privateIps && (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd'))) return address
+    return mint('IP', address)
+  })
+  // pi-redact: compressed IPv6, under the same private-address rule; the
+  // loopback `::1` counts as private, as 127.0.0.1 does.
+  if (!out.includes('::')) return out
+  return out.replace(IPV6_SHORT, address => {
+    if (!isShortV6(address) || cfg.allow.has(address)) return address
+    const lower = address.toLowerCase()
+    if (!cfg.privateIps && (lower === '::1' || lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd'))) return address
     return mint('IP', address)
   })
 }

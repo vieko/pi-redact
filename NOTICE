@@ -18,6 +18,9 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
   line; `$env:NAME = "..."` and `["NAME"] = "..."`; the flags `--passphrase`,
   `-storepass`, `-keypass` and `ssh-keygen -N`; a quoted value that holds an
   escaped quote (`\"`, or `''` in single quotes)
+- with pii on, hide compressed IPv6 addresses (one `::`), and keep a mail
+  address as an example only for a bare example word (john@, user@) or an
+  example domain; mail.com and email.com are no longer example domains
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)
