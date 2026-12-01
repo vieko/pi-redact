@@ -692,6 +692,38 @@ const INNER_QUOTED = new RegExp(
   String.raw`((["'])((?:[A-Za-z0-9._-]*[_.-]|pg)?${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*[:=][ \t]*)(?!\2)(\\?["'])((?:(?!\2)[^\n]){3,200}?(?=${QUOTE_END})|(?:(?!\2)[^\n]){3,200}?)\4`,
   'gi',
 )
+// pi-redact: a comment after a value (#20): a `#` or `//` after a blank.
+// With no blank before it, the `#` is part of the value (`abc#123`).
+const COMMENT = String.raw`[ \t]+(?:#|\/\/)`
+// pi-redact: the keys of STRONG_LINE with a comment after the value (#20):
+// `password: x # prod`, `password: x  // old`, `DB_PASS=x # rotated`.
+// STRONG_LINE only takes a value that ends the line, so the comment kept the
+// password on screen. The value is one word, and the comment stays as it is.
+// Anchored at `^`, so one start per line; the value is bounded.
+const COMMENT_PASSWORD = new RegExp(
+  String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*([:=])[ \t]*)([^\s"'#;][^\s"';]{2,199})(?=${COMMENT})`,
+  'gim',
+)
+// pi-redact: the key of ENV_PASS (#20). Before a comment its value is judged
+// as ENV_PASS judges it at the end of a line: the digits in
+// `DB_PASS=<digits> # rotated` are a password, not a count.
+const ENV_PASS_KEY = /^[A-Z0-9_]*_PASS$/
+// pi-redact: the same keys as a Markdown bold label (#20): `**password:** x`,
+// `**Password**: x`, `- **db password:** x`, also with `__`. No other form
+// reads a key between the marks. Up to three words may stand before the key
+// inside the marks. A short name needs a prefix (`db_pass`), as in
+// WORD_PASSWORD: `**first pass:** 3.2s` is prose. The value is one word that
+// ends the line or stands before a comment, so `**Password:** see the vault`
+// is left. One start per run of marks (the lookbehind), and every repeat
+// before the value is bounded, so a long run of marks, words or key
+// characters costs a fixed amount per start.
+const BOLD_PASSWORD = new RegExp(
+  String.raw`((?<![\w*])(\*\*|__)((?:[A-Za-z0-9._-]{1,40}[ \t]{1,4}){0,3}?[A-Za-z0-9._-]{0,40}(?:${PW_WORD}|[_.-]${SHORT_PW}))[ \t]{0,4}(?::\2|\2[ \t]{0,4}:)[ \t]{0,40})([^\s"'#;][^\s"';]{2,199})(?=[ \t]*\r?$|${COMMENT})`,
+  'gim',
+)
+// pi-redact: a Markdown code span around the value of a bold label (#20):
+// the backticks stay on screen and the value between them is judged.
+const CODE_SPAN = /^`([^`]{3,})`$/
 // `DB_PASS=`: upper case with a separator only, so prose `Pass:` is left.
 const ENV_PASS = /^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?()[A-Z0-9_]*_PASS[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})[ \t]*$/gm
 // A Gmail app password written unquoted: four groups of four letters.
@@ -1304,6 +1336,20 @@ function scrubAssignments(text: string, cfg: Config): string {
       PROSE_VALUE.test(v) || DECLARATION.test(whole.slice(Math.max(0, offset - 15), offset + 1)) ? m : value(head, key, v),
     )
     out = out.replace(INNER_QUOTED, (_m, head: string, _q: string, key: string, quote: string, v: string) => value(head + quote, key, v, quote))
+    // pi-redact: two more places for the key (#20): before a comment, and
+    // as a Markdown bold label. After a `:` a prose value is kept, as in the
+    // forms above (PROSE_VALUE): `password: required # min 12 chars`. After
+    // `=` there is no prose, and the value is judged as at the end of a line.
+    out = out.replace(COMMENT_PASSWORD, (m, head: string, key: string, sep: string, v: string) =>
+      sep === ':' && PROSE_VALUE.test(v) ? m : value(head, ENV_PASS_KEY.test(key) ? '' : key, v),
+    )
+    // pi-redact: a word in `_` marks after a bold label (#20) is Markdown
+    // italic, so it is prose too: `**Password:** _redacted_`.
+    out = out.replace(BOLD_PASSWORD, (m, head: string, _mark: string, key: string, v: string) => {
+      if (PROSE_VALUE.test(v) || PROSE_VALUE.test(v.replace(/^_{1,2}|_{1,2}$/g, ''))) return m
+      const span = v.match(CODE_SPAN)
+      return span ? value(head + '`', key, span[1]!, '`') : value(head, key, v)
+    })
     out = out.replace(ENV_PASS, (_m, head: string, _k: string, v: string) => value(head, '', v))
     out = out.replace(BLOCK_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
     out = out.replace(KV_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
