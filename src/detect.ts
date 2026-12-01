@@ -601,6 +601,17 @@ const JWE_DIRECT = new RegExp(
   word('eyJ', String.raw`[A-Za-z0-9_-]{8,4096}\.\.[A-Za-z0-9_-]{8,64}\.[A-Za-z0-9_-]{1,16384}\.[A-Za-z0-9_-]{8,128}(?![A-Za-z0-9_-])`, 'A-Za-z0-9_-'),
   'g',
 )
+// pi-redact: a JWE compact token with an empty ciphertext (an empty
+// plaintext, or a detached one): `<header>.<key>.<iv>..<tag>` and, with
+// `alg: dir`, `<header>..<iv>..<tag>`. DOTTED ends at the `..` before the
+// tag and JWE_DIRECT wants a ciphertext, so the auth tag stayed on screen
+// (and the IV too, when the key part was empty). The caller takes the match
+// only when the header is a JWE header. Each part ends at a `.`, so the
+// match is linear, and word() keeps it to one starting point per run.
+const JWE_NO_TEXT = new RegExp(
+  word('eyJ', String.raw`[A-Za-z0-9_-]{8,4096}\.(?:[A-Za-z0-9_-]{8,4096})?\.[A-Za-z0-9_-]{8,64}\.\.[A-Za-z0-9_-]{8,128}(?![A-Za-z0-9_-])`, 'A-Za-z0-9_-'),
+  'g',
+)
 
 // The password inside a connection string: postgres://user:PASSWORD@host.
 // The user may be empty (redis://:pw@host), and the password may hold `/` or
@@ -782,6 +793,28 @@ function isStandIn(v: string): boolean {
 // `-srckeypass`, `-destkeypass`. They were left on the command line.
 const CLI_FLAG =
   /((?:^|\s)--?(?:password|passwd|pass|passphrase|(?:src|dest)?(?:storepass|keypass)|api-key|apikey|api_key|token|client-secret|auth-token|access-token)(?:=|[ \t]+)(["']?))(?![$<{%])([^\s"'=-][^\s"']{2,200})\2/g
+// pi-redact: a word of prose after a password flag is not its value: `use
+// -srcstorepass and -deststorepass`, `set --password only when`, `the
+// -storepass or -keypass flag` had `and`, `only`, `flag` hidden. The words
+// kept are a closed list: English function words (conjunctions, prepositions,
+// auxiliaries, determiners, a few adverbs) and the nouns for a flag itself.
+// Lowercase only, the whole value, at most one closing `.,;:)` after it.
+const FLAG_PROSE = new Set(
+  (
+    'and or nor but to for with without from into in on at by of as via ' +
+    'if when then than unless until while where since because before after ' +
+    'is are was were be has have had does do did can could will would should must may might ' +
+    'the this that these those any all both each either neither every no not ' +
+    'only also too instead here there again once twice itself alone which ' +
+    'flag flags option options argument arguments parameter parameters switch switches'
+  ).split(' '),
+)
+// Only a bare word after blanks is read as prose: `--password=only` and
+// `--password "only"` are written as a value and stay hidden.
+function isFlagProse(head: string, quote: string, v: string): boolean {
+  if (quote !== '' || head.endsWith('=')) return false
+  return FLAG_PROSE.has(/[.,;:)]$/.test(v) ? v.slice(0, -1) : v)
+}
 const CLI_USERPASS =
   /(\b(?:curl|wget|http|https|xh|httpie|lftp|ftp)\b[^\n|;&]*?\s(?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)["']?[^\s:"'$]+:)(?!\$)([^\s"'`]{3,200})/g
 const MYSQL_P =
@@ -1256,6 +1289,8 @@ function scrubCommandLines(text: string, cfg: Config): string {
   if (/-(?:pass|api|token|client|auth|access|(?:src|dest)?(?:storepass|keypass))/.test(out)) {
     out = out.replace(CLI_FLAG, (m, head: string, quote: string, v: string) => {
       if (/^[A-Z][A-Z0-9_]*$/.test(v) || /^[A-Za-z_]+=/.test(v) || /^[A-Za-z]+(?:[-_][A-Za-z]+)+$/.test(v)) return m
+      // pi-redact: `--password only when`, `-keypass flag`: prose, see FLAG_PROSE.
+      if (isFlagProse(head, quote, v)) return m
       return pairOut(cfg, head, v, quote)
     })
   }
@@ -1703,7 +1738,12 @@ export function scrubSecrets(text: string, cfg: Config): string {
     // several placeholders, with short pieces left in the clear.
     // pi-redact: a JWE with an empty key part before that, whole, for the
     // same reason: its header is the same in every token of one issuer.
-    const jwe = text.includes('eyJ') && text.includes('..') ? text.replace(JWE_DIRECT, (m) => (cfg.allow.has(m) ? m : mint('SECRET', m))) : text
+    // pi-redact: a JWE with an empty ciphertext before both, whole. Two
+    // dots are common in other text (`a..b.c..d`, a git range), so the
+    // header must be a JWE header: it names an `enc`.
+    const dots = text.includes('eyJ') && text.includes('..')
+    const bare = dots ? text.replace(JWE_NO_TEXT, (m) => (cfg.allow.has(m) || !isJweHeader(m.slice(0, m.indexOf('.'))) ? m : mint('SECRET', m))) : text
+    const jwe = dots ? bare.replace(JWE_DIRECT, (m) => (cfg.allow.has(m) ? m : mint('SECRET', m))) : bare // pi-redact: reads `bare`, was `text`
     let out = jwe.includes('eyJ') ? jwe.replace(DOTTED, (m) => scrubJwtChain(m, cfg)) : jwe // pi-redact: reads `jwe`, was `text`
     out = rehideKnown(out)
     out = parkOpaque(out)
