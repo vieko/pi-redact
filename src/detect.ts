@@ -804,8 +804,20 @@ const CMD_PW_TOOLS: [cmd: string, flag: string][] = [
   [String.raw`redis-cli|valkey-cli`, String.raw`-a[ \t]+`],
   [String.raw`ldap[a-z]+`, String.raw`-w[ \t]+`],
 ]
+// pi-redact: each pattern always matches once it has found its command, so a
+// long line is read once and not once per command name on it (#20: `sshpass `
+// 50,000 times on one line took about 33 s). Before, a command with no flag
+// after it failed only at the end of the line, and the search began again at
+// the next command name. Now the match ends at the first of: the flag with its
+// value (groups 2 to 4 are set, and the value is hidden), a `|`, `;`, `&` or
+// newline, or the end of the text (the groups are unset, and the text is put
+// back as it was). The search then goes on from there. The command names it
+// passes over had no flag before that point either, so the same values are
+// hidden and kept as before. The gap between a command and its flag has no
+// bound.
 const CMD_PW = CMD_PW_TOOLS.map(
-  ([cmd, flag]) => new RegExp(String.raw`(\b(?:${cmd})\b[^\n|;&]*?[ \t]${flag}(["']?))(?![$-])([^\s"']{3,200})\2`, 'g'),
+  ([cmd, flag]) =>
+    new RegExp(String.raw`(\b(?:${cmd})\b[^\n|;&]*?)(?:([ \t]${flag}(["']?))(?![$-])([^\s"']{3,200})\3|(?=[\n|;&])|$)`, 'g'),
 )
 const CMD_PW_GATE = /sshpass|login|mongo|7z|sqlcmd|zip|redis-cli|valkey-cli|ldap/
 // pi-redact: the passphrases of ssh-keygen: `-N <new>`, and `-P <old>`, which
@@ -1256,7 +1268,11 @@ function scrubCommandLines(text: string, cfg: Config): string {
   if (out.includes('password')) out = out.replace(NETRC, (_m, head: string, v: string) => pairOut(cfg, head, v))
   if (out.includes('gh')) out = out.replace(GH_SECRET, (_m, head: string, _q: string, v: string) => pairOut(cfg, head, v))
   if (CMD_PW_GATE.test(out)) {
-    for (const re of CMD_PW) out = out.replace(re, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q))
+    // pi-redact: a match with no value is a command that has no password
+    // flag, and is put back as it was; see CMD_PW.
+    for (const re of CMD_PW) {
+      out = out.replace(re, (m, cmd: string, flag?: string, q?: string, v?: string) => (v === undefined ? m : pairOut(cfg, cmd + (flag ?? ''), v, q)))
+    }
   }
   // pi-redact: ssh-keygen -N and -P, see SSH_KEYGEN.
   if (out.includes('ssh-keygen')) {

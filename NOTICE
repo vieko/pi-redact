@@ -30,6 +30,9 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - hide `password: x` in three more places (#20): a line start before `, more`, after a word, after a quote
 - hide a JWE with a key part (#20) as one value: a JWT whose header names
   an `enc` takes its ciphertext and auth tag with it
+- read a line once for the per-command password flags (#20; CMD_PW:
+  `sshpass -p`, `docker login -p`, `zip -P`, ...), not once per command name
+  on it; the same values are hidden and kept
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)
