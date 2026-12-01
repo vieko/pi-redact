@@ -24,6 +24,8 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - keep MAC addresses, prose about a ".NET user", the value after a data key
   or a word that only ends in "key" (`partition_key`, `monkey`), and a cache
   key after a bare `key:` (`node-cache-Linux-x64-npm-<hex>`)
+- hide a JWE with a key part (#20) as one value: a JWT whose header names
+  an `enc` takes its ciphertext and auth tag with it
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)
