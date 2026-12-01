@@ -43,6 +43,7 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
   `-storepass or -keypass flag`; a closed list of function words and flag nouns
 - hide `password: x` in two more places (#20): later on a line before a `#` or `//` comment (after a word, a `,` or a `;`), and in quotes after a Markdown bold key (`**password:** "x"`)
 - keep a git range from a name that starts with `eyJ` to a dotted name (#20; `git log eyJsonParser..release-2026.1.candidate`): two dots after an `eyJ` word start a JWE only when the word is a JWE header, one that names an `enc`
+- scrub a text that hides many values in half the time (#20; the 8 MB `password lines` timing case), with the same values hidden and kept under the same placeholders: a short value's placeholder hash is computed in place (shaBlock), the index of hidden values is a bit table and its scan a function of its own (EchoIndex, nextPrefix), and ten password patterns are not run on a text that lacks a character they need (holds)
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)

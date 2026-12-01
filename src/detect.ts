@@ -59,20 +59,126 @@ const WHOLE_TAG = /^\[REDACTED-(?:SECRET|EMAIL|IP|LITERAL)-[0-9a-f]{8}\]$/
 // per session with setTagKey(); without one, each module load draws a random
 // key, so tags stay unlinkable across processes as upstream intends.
 let tagKey: Uint8Array = randomBytes(32)
-let pads = hmacPads(tagKey)
 
 // HMAC-SHA256 with the two padded key blocks hashed once and copied per tag:
 // createHmac() per value made the vendored timing cases twice as slow.
-function hmacPads(key: Uint8Array): { inner: Hash; outer: Hash } {
+// pi-redact: `innerState` and `outerState` are the same two hashes as SHA-256
+// states, for the short path of tagHex().
+type Pads = { inner: Hash; outer: Hash; innerState: Int32Array; outerState: Int32Array }
+function hmacPads(key: Uint8Array): Pads {
   const block = Buffer.alloc(64)
   Buffer.from(key.length > 64 ? createHash('sha256').update(key).digest() : key).copy(block)
-  const inner = createHash('sha256').update(block.map(b => b ^ 0x36))
-  const outer = createHash('sha256').update(block.map(b => b ^ 0x5c))
-  return { inner, outer }
+  const ipad = block.map(b => b ^ 0x36)
+  const opad = block.map(b => b ^ 0x5c)
+  const inner = createHash('sha256').update(ipad)
+  const outer = createHash('sha256').update(opad)
+  return { inner, outer, innerState: shaStateAfter(ipad), outerState: shaStateAfter(opad) }
 }
 
+// pi-redact: SHA-256 for one 64-byte block, for speed only (#20). A tag took
+// two copies of a Hash object and two digests: about a sixth of the time of
+// a scan that mints 380,000 passwords, and much of its garbage. A short
+// message is one block after each padded key block, so tagHex() runs the two
+// blocks here on typed arrays and allocates nothing. The tags are the same:
+// test/stable-tags.test.ts and test/scrub-speed.test.ts compare them with
+// createHmac().
+const SHA_K = Int32Array.from([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
+  0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
+  0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
+  0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+  0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+  0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+])
+const SHA_INIT = Int32Array.from([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19])
+// The message schedule and the state of the block being hashed. `w[0..15]`
+// is the block as big-endian words.
+const shaW = new Int32Array(64)
+const shaState = new Int32Array(8)
+
+function shaBlock(st: Int32Array, w: Int32Array): void {
+  for (let i = 16; i < 64; i++) {
+    const x = w[i - 15]!
+    const y = w[i - 2]!
+    w[i] = (w[i - 16]! + w[i - 7]! + (((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3)) + (((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10))) | 0
+  }
+  let a = st[0]!, b = st[1]!, c = st[2]!, d = st[3]!, e = st[4]!, f = st[5]!, g = st[6]!, h = st[7]!
+  for (let i = 0; i < 64; i++) {
+    const t1 = (h + (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) + ((e & f) ^ (~e & g)) + SHA_K[i]! + w[i]!) | 0
+    const t2 = ((((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) + ((a & b) ^ (a & c) ^ (b & c))) | 0
+    h = g
+    g = f
+    f = e
+    e = (d + t1) | 0
+    d = c
+    c = b
+    b = a
+    a = (t1 + t2) | 0
+  }
+  st[0] = (st[0]! + a) | 0
+  st[1] = (st[1]! + b) | 0
+  st[2] = (st[2]! + c) | 0
+  st[3] = (st[3]! + d) | 0
+  st[4] = (st[4]! + e) | 0
+  st[5] = (st[5]! + f) | 0
+  st[6] = (st[6]! + g) | 0
+  st[7] = (st[7]! + h) | 0
+}
+
+// The SHA-256 state after one 64-byte block.
+function shaStateAfter(block: Uint8Array): Int32Array {
+  const st = Int32Array.from(SHA_INIT)
+  for (let i = 0; i < 16; i++) shaW[i] = (block[4 * i]! << 24) | (block[4 * i + 1]! << 16) | (block[4 * i + 2]! << 8) | block[4 * i + 3]!
+  shaBlock(st, shaW)
+  return st
+}
+
+// pi-redact: this line stood above hmacPads(), under `tagKey`; the constants
+// of shaBlock() must exist before it runs.
+let pads = hmacPads(tagKey)
+
+// pi-redact: the two hex digits of each byte, for the short path of tagHex().
+const HEX_BYTE = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, '0'))
+
 function tagHex(kind: Kind, value: string, attempt: number): string {
-  const inner = pads.inner.copy().update(`${kind}\u0000${attempt}\u0000${value}`).digest()
+  // pi-redact: the message is `head` and then the value, as before. When it
+  // is ASCII and at most 55 bytes long, it fills one block with its padding
+  // (a 0x80 byte and the length in bits): see shaBlock(). The tag is the
+  // first four bytes of the outer hash. Any other message takes the Hash
+  // objects below, as before. `head` is always ASCII: a kind and a number.
+  const head = `${kind}\u0000${attempt}\u0000`
+  const n = head.length + value.length
+  if (n <= 55) {
+    const w = shaW
+    w.fill(0, 0, 16)
+    let i = 0
+    for (; i < head.length; i++) w[i >> 2]! |= head.charCodeAt(i) << (24 - 8 * (i & 3))
+    let ascii = true
+    for (let j = 0; j < value.length; j++, i++) {
+      const c = value.charCodeAt(j)
+      if (c > 127) {
+        ascii = false
+        break
+      }
+      w[i >> 2]! |= c << (24 - 8 * (i & 3))
+    }
+    if (ascii) {
+      w[n >> 2]! |= 0x80 << (24 - 8 * (n & 3))
+      w[15] = (64 + n) * 8
+      shaState.set(pads.innerState)
+      shaBlock(shaState, w)
+      // The outer message: the inner hash, 32 bytes, after the key block.
+      for (let k = 0; k < 8; k++) w[k] = shaState[k]!
+      w[8] = 0x80 << 24
+      w.fill(0, 9, 15)
+      w[15] = (64 + 32) * 8
+      shaState.set(pads.outerState)
+      shaBlock(shaState, w)
+      const x = shaState[0]!
+      return HEX_BYTE[x >>> 24]! + HEX_BYTE[(x >>> 16) & 255]! + HEX_BYTE[(x >>> 8) & 255]! + HEX_BYTE[x & 255]!
+    }
+  }
+  const inner = pads.inner.copy().update(head + value).digest() // pi-redact: `head + value` was written as one template
   return pads.outer.copy().update(inner).digest('hex').slice(0, 8)
 }
 
@@ -226,30 +332,58 @@ const PREFIX = 8
 // prefix that thousands of values share costs one set lookup per length,
 // not a walk of the whole list.
 type ByLength = { lengths: number[]; values: Set<string> }
-type EchoIndex = { hashes: Set<number>; byPrefix: Map<string, ByLength>; top: number }
+// pi-redact: three changes to the index, for speed only (#20: 380,000 values
+// minted in one 8 MB scan took 1.2 s to index and look for). The same values
+// are found at the same places.
+// - `bits` is a bit table in place of a Set of the prefix hashes: the scan
+//   asks it at every character of the text, and a typed array answers faster
+//   than a Set and is built faster. A hash picks one 32-bit word and two bits
+//   in it, and there are two words or more for each prefix, so of the offsets
+//   that start no prefix fewer than one in three hundred goes on to
+//   `byPrefix`, and fails there.
+// - a prefix that one value has (nearly all of them) holds the value itself,
+//   not a ByLength with a list and a Set of one.
+// - the hash is kept as a signed 32-bit number (`| 0`, was `>>> 0`): the
+//   same 32 bits, which the scan adds and multiplies faster.
+type EchoIndex = { bits: Int32Array; mask: number; byPrefix: Map<string, string | ByLength>; top: number }
 
 function prefixHash(text: string, at: number): number {
   let h = 0
-  for (let i = 0; i < PREFIX; i++) h = (Math.imul(h, 31) + text.charCodeAt(at + i)) >>> 0
+  for (let i = 0; i < PREFIX; i++) h = (Math.imul(h, 31) + text.charCodeAt(at + i)) | 0 // pi-redact: was `>>> 0`
   return h
 }
 
 function buildEchoIndex(values: Iterable<string>): EchoIndex {
-  const byPrefix = new Map<string, ByLength>()
+  const byPrefix = new Map<string, string | ByLength>()
   for (const v of values) {
     const p = v.slice(0, PREFIX)
-    let entry = byPrefix.get(p)
-    if (!entry) byPrefix.set(p, (entry = { lengths: [], values: new Set() }))
+    const entry = byPrefix.get(p)
+    // pi-redact: the first value under a prefix is stored as it is.
+    if (entry === undefined) {
+      byPrefix.set(p, v)
+      continue
+    }
+    if (typeof entry === 'string') {
+      if (entry !== v) byPrefix.set(p, { lengths: entry.length === v.length ? [v.length] : [entry.length, v.length], values: new Set([entry, v]) })
+      continue
+    }
     if (!entry.lengths.includes(v.length)) entry.lengths.push(v.length)
     entry.values.add(v)
   }
-  for (const entry of byPrefix.values()) entry.lengths.sort((a, b) => b - a)
-  const hashes = new Set<number>()
-  for (const p of byPrefix.keys()) hashes.add(prefixHash(p, 0))
+  // pi-redact: a power of two of 32-bit words, two or more for each prefix.
+  let words = 1024
+  while (words < 2 * byPrefix.size) words *= 2
+  const bits = new Int32Array(words)
+  const mask = words - 1
+  for (const [p, entry] of byPrefix) {
+    if (typeof entry !== 'string') entry.lengths.sort((a, b) => b - a)
+    const h = prefixHash(p, 0)
+    bits[(h >>> 5) & mask]! |= (1 << (h & 31)) | (1 << (h >>> 27))
+  }
   // 31 to the power PREFIX - 1, to take the oldest character out of the hash.
   let top = 1
   for (let i = 0; i < PREFIX - 1; i++) top = Math.imul(top, 31) >>> 0
-  return { hashes, byPrefix, top }
+  return { bits, mask, byPrefix, top }
 }
 
 function rehideKnown(text: string): string {
@@ -266,34 +400,62 @@ function rehideLocal(text: string, values: Set<string>): string {
   return out
 }
 
+// pi-redact: the scan loop of rehideWith(), as a function of its own (#20,
+// for speed only). It returns the first offset from `from` up to, but not
+// including, `to` whose PREFIX characters may be a prefix of the index, or
+// -1. rehideWith() calls it for SCAN_STEP offsets at a time. As one loop
+// over the whole text, in a function that is called once per text, the scan
+// often ran in a slower tier of the JavaScript compiler, three times as long
+// (0.6 s more on 22 MB); a small function that is called often is compiled
+// once and stays compiled.
+const SCAN_STEP = 4096
+function nextPrefix(text: string, ix: EchoIndex, from: number, to: number): number {
+  const bits = ix.bits
+  const mask = ix.mask
+  const top = ix.top
+  let h = prefixHash(text, from)
+  for (let i = from; ; ) {
+    const both = (1 << (h & 31)) | (1 << (h >>> 27))
+    if ((bits[(h >>> 5) & mask]! & both) === both) return i // pi-redact: was `ix.hashes.has(h)`
+    if (++i >= to) return -1
+    h = (Math.imul((h - Math.imul(text.charCodeAt(i - 1), top)) | 0, 31) + text.charCodeAt(i + PREFIX - 1)) | 0 // pi-redact: was `>>> 0`, twice
+  }
+}
+
 function rehideWith(text: string, ix: EchoIndex): string {
   if (text.length < PREFIX) return text
   const parts: string[] = []
   let last = 0
-  let h = prefixHash(text, 0)
-  for (let i = 0; i + PREFIX <= text.length; ) {
-    if (ix.hashes.has(h)) {
-      const entry = ix.byPrefix.get(text.slice(i, i + PREFIX))
-      let found: string | undefined
-      if (entry) {
-        for (const n of entry.lengths) {
-          const v = text.slice(i, i + n)
-          if (v.length === n && entry.values.has(v)) {
-            found = v
-            break
-          }
+  // pi-redact: the offsets are walked as before: each one in turn, and past
+  // a value that is found. nextPrefix() skips those that start no prefix.
+  const end = text.length - PREFIX + 1
+  for (let i = 0; i < end; ) {
+    const to = Math.min(end, i + SCAN_STEP)
+    i = nextPrefix(text, ix, i, to)
+    if (i < 0) {
+      i = to
+      continue
+    }
+    const entry = ix.byPrefix.get(text.slice(i, i + PREFIX))
+    let found: string | undefined
+    // pi-redact: the one value under this prefix, see EchoIndex.
+    if (typeof entry === 'string') {
+      if (text.startsWith(entry, i)) found = entry
+    } else if (entry) {
+      for (const n of entry.lengths) {
+        const v = text.slice(i, i + n)
+        if (v.length === n && entry.values.has(v)) {
+          found = v
+          break
         }
       }
-      if (found) {
-        parts.push(text.slice(last, i), mint('SECRET', found))
-        i += found.length
-        last = i
-        if (i + PREFIX <= text.length) h = prefixHash(text, i)
-        continue
-      }
     }
-    if (i + PREFIX >= text.length) break
-    h = (Math.imul((h - Math.imul(text.charCodeAt(i), ix.top)) >>> 0, 31) + text.charCodeAt(i + PREFIX)) >>> 0
+    if (found) {
+      parts.push(text.slice(last, i), mint('SECRET', found))
+      i += found.length
+      last = i
+      continue
+    }
     i++
   }
   if (last === 0) return text
@@ -1412,6 +1574,14 @@ function scrubCommandLines(text: string, cfg: Config): string {
   return out
 }
 
+// pi-redact: true when `text` holds `a` or `b` (#20, for speed only). Ten of
+// the patterns in scrubAssignments() cannot match without one character or
+// short word: a quote, a `,` or `;`, a `#` or `//`, `**` or `__`, `_PASS`, a
+// `|` or `>`, an `=`. A text without it is not read for that pattern: there
+// is nothing in it to find. On 8 MB of `password: x` lines those ten passes
+// took about 0.45 s and found nothing.
+const holds = (text: string, a: string, b: string): boolean => text.includes(a) || text.includes(b)
+
 function scrubAssignments(text: string, cfg: Config): string {
   let out = text
   // A value under a key that says it is public is left: a publishable key.
@@ -1428,29 +1598,31 @@ function scrubAssignments(text: string, cfg: Config): string {
     return head + v + tail
   }
   if (/pass|secret|key|token|pw/i.test(out)) {
-    out = out.replace(STRONG_QUOTED, (_m, head: string, _q: string, key: string, quote: string, v: string) => value(head + quote, key, v, quote))
+    // pi-redact: `if (holds(...))` or `if (out.includes(...))` before ten of
+    // these passes, see holds(). STRONG_QUOTED needs a quote.
+    if (holds(out, '"', "'")) out = out.replace(STRONG_QUOTED, (_m, head: string, _q: string, key: string, quote: string, v: string) => value(head + quote, key, v, quote))
     out = out.replace(APP_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
     out = out.replace(STRONG_LINE, (_m, head: string, key: string, v: string) => value(head, key, v))
     // pi-redact: a name before `,`, `;` or a closing bracket is code
     // (`{ user: u, password: pw }`), as `password: pw,` is on a line.
-    out = out.replace(LIST_PASSWORD, (m, head: string, key: string, v: string, close: string, sep?: string) =>
+    if (holds(out, ',', ';')) out = out.replace(LIST_PASSWORD, (m, head: string, key: string, v: string, close: string, sep?: string) =>
       (close || sep) && /^[A-Za-z_$][\w$.]*$/.test(v) ? m : value(head, key, v),
     )
     // pi-redact: three more places for the key (#20): the start of a line
     // with more text after the value, after a word, and right after a quote.
     // A plain name before the `,` is code, as in LIST_PASSWORD.
-    out = out.replace(LINE_ITEM_PASSWORD, (m, head: string, key: string, v: string) =>
+    if (holds(out, ',', ';')) out = out.replace(LINE_ITEM_PASSWORD, (m, head: string, key: string, v: string) =>
       /^[A-Za-z_$][\w$.]*$/.test(v) || PROSE_VALUE.test(v) ? m : value(head, key, v),
     )
     out = out.replace(WORD_PASSWORD, (m, head: string, key: string, v: string, offset: number, whole: string) =>
       PROSE_VALUE.test(v) || DECLARATION.test(whole.slice(Math.max(0, offset - 15), offset + 1)) ? m : value(head, key, v),
     )
-    out = out.replace(INNER_QUOTED, (_m, head: string, _q: string, key: string, quote: string, v: string) => value(head + quote, key, v, quote))
+    if (holds(out, '"', "'")) out = out.replace(INNER_QUOTED, (_m, head: string, _q: string, key: string, quote: string, v: string) => value(head + quote, key, v, quote))
     // pi-redact: two more places for the key (#20): before a comment, and
     // as a Markdown bold label. After a `:` a prose value is kept, as in the
     // forms above (PROSE_VALUE): `password: required # min 12 chars`. After
     // `=` there is no prose, and the value is judged as at the end of a line.
-    out = out.replace(COMMENT_PASSWORD, (m, head: string, key: string, sep: string, v: string) =>
+    if (holds(out, '#', '//')) out = out.replace(COMMENT_PASSWORD, (m, head: string, key: string, sep: string, v: string) =>
       sep === ':' && PROSE_VALUE.test(v) ? m : value(head, ENV_PASS_KEY.test(key) ? '' : key, v),
     )
     // pi-redact: the same key later on a line, before a comment (#20). What
@@ -1461,7 +1633,7 @@ function scrubAssignments(text: string, cfg: Config): string {
     // and a plain name before the bracket that closes the list are kept;
     // that bracket stays outside the placeholder. A value that starts with a
     // placeholder was taken by an earlier pass.
-    out = out.replace(MID_COMMENT_PASSWORD, (m, head: string, list: string | undefined, key: string, v: string, offset: number, whole: string) => {
+    if (holds(out, '#', '//')) out = out.replace(MID_COMMENT_PASSWORD, (m, head: string, list: string | undefined, key: string, v: string, offset: number, whole: string) => {
       if (PROSE_VALUE.test(v) || v.startsWith('[REDACTED-')) return m
       if (list === undefined) {
         if (BARE_SHORT_KEY.test(key) || DECLARATION.test(whole.slice(Math.max(0, offset - 56), offset).trimEnd())) return m
@@ -1476,16 +1648,16 @@ function scrubAssignments(text: string, cfg: Config): string {
     // italic, so it is prose too: `**Password:** _redacted_`.
     // pi-redact: a word in quotes after a bold label (#20) is judged the
     // same way, and the quotes stay around the placeholder.
-    out = out.replace(BOLD_PASSWORD, (m, head: string, _mark: string, key: string, quote: string | undefined, quoted: string | undefined, bare: string | undefined) => {
+    if (holds(out, '**', '__')) out = out.replace(BOLD_PASSWORD, (m, head: string, _mark: string, key: string, quote: string | undefined, quoted: string | undefined, bare: string | undefined) => {
       const v = quoted ?? bare!
       if (PROSE_VALUE.test(v) || PROSE_VALUE.test(v.replace(/^_{1,2}|_{1,2}$/g, ''))) return m
       if (quote) return value(head + quote, key, v, quote)
       const span = v.match(CODE_SPAN)
       return span ? value(head + '`', key, span[1]!, '`') : value(head, key, v)
     })
-    out = out.replace(ENV_PASS, (_m, head: string, _k: string, v: string) => value(head, '', v))
-    out = out.replace(BLOCK_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
-    out = out.replace(KV_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
+    if (out.includes('_PASS')) out = out.replace(ENV_PASS, (_m, head: string, _k: string, v: string) => value(head, '', v))
+    if (holds(out, '|', '>')) out = out.replace(BLOCK_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
+    if (out.includes('=')) out = out.replace(KV_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
   }
   if (PW_SYMBOL.test(out)) {
     out = out.replace(QUOTED_VALUE, (m, q: string, v: string, offset: number, whole: string) => {
