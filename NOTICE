@@ -21,6 +21,9 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - with pii on, hide compressed IPv6 addresses (one `::`), and keep a mail
   address as an example only for a bare example word (john@, user@) or an
   example domain; mail.com and email.com are no longer example domains
+- hide more password flags (#20): keytool `-srcstorepass`, `-deststorepass`,
+  `-srckeypass`, `-destkeypass`, and `ssh-keygen -P`; ssh-keygen `-N` and `-P`
+  are read by one linear pass (SSH_KEYGEN), no longer by a CMD_PW_TOOLS row
 - keep MAC addresses, prose about a ".NET user", the value after a data key
   or a word that only ends in "key" (`partition_key`, `monkey`), and a cache
   key after a bare `key:` (`node-cache-Linux-x64-npm-<hex>`)
