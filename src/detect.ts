@@ -193,6 +193,7 @@ export function setTagKey(key: Uint8Array): void {
   keyed.clear()
   echo.clear()
   echoIndex = null
+  echoNew.length = 0 // pi-redact: with the index gone there is nothing to add to
 }
 
 // pi-redact: placeholders minted for a value taken because of the name or
@@ -238,7 +239,7 @@ function remember(value: string): void {
   const echoes = echoable(value)
   if (echoes && !echo.has(value)) {
     echo.add(value)
-    echoIndex = null
+    if (echoIndex) echoNew.push(value) // pi-redact: was `echoIndex = null`, see echoNew
   }
   if (local && (echoes || localWorthy(value))) local.add(value)
 }
@@ -257,7 +258,7 @@ export function keepSecret(value: string): string {
   const tag = mint('SECRET', value)
   if (value.length >= PREFIX && !echo.has(value)) {
     echo.add(value)
-    echoIndex = null
+    if (echoIndex) echoNew.push(value) // pi-redact: was `echoIndex = null`, see echoNew
   }
   return tag
 }
@@ -300,6 +301,17 @@ export function escapeLiteralTags(text: string): string {
 // would fire on it: a tool that echoes a restored key must not print it.
 const echo = new Set<string>()
 let echoIndex: EchoIndex | null = null
+// pi-redact: the values put in `echo` since `echoIndex` was built (#20).
+// Each new value used to throw the index away, and the next rehideKnown()
+// built it again from every value in `echo`: a session of many short scrubs
+// that each hide one new value (a token in each tool output) was quadratic,
+// 48 s for 20,000 one-line scrubs. Now rehideKnown() adds these values to
+// the index it has, see addToEchoIndex(). They wait here until then and are
+// not added at once, so that the index holds what a rebuild held at the same
+// moment. A value can turn up while rehideWith() scans with the index (a
+// known value that quotes a placeholder is minted with the placeholder put
+// back), and as before it is looked for from the next scrub on.
+const echoNew: string[] = []
 // The values minted during the current scan, to hide at their other spots.
 let local: Set<string> | null = null
 
@@ -353,42 +365,88 @@ function prefixHash(text: string, at: number): number {
   return h
 }
 
-function buildEchoIndex(values: Iterable<string>): EchoIndex {
-  const byPrefix = new Map<string, string | ByLength>()
-  for (const v of values) {
-    const p = v.slice(0, PREFIX)
-    const entry = byPrefix.get(p)
-    // pi-redact: the first value under a prefix is stored as it is.
-    if (entry === undefined) {
-      byPrefix.set(p, v)
-      continue
-    }
-    if (typeof entry === 'string') {
-      if (entry !== v) byPrefix.set(p, { lengths: entry.length === v.length ? [v.length] : [entry.length, v.length], values: new Set([entry, v]) })
-      continue
-    }
-    if (!entry.lengths.includes(v.length)) entry.lengths.push(v.length)
-    entry.values.add(v)
+// pi-redact: puts one value under its prefix, and says whether the prefix is
+// new (#20). It was the body of the loop in buildEchoIndex(); as a function
+// it also serves addToEchoIndex(). The lengths under a prefix are put in
+// order here, longest first, as each one arrives: buildEchoIndex() sorted
+// them once at its end, and an index that takes more values later is never
+// at its end.
+function indexValue(byPrefix: Map<string, string | ByLength>, v: string): boolean {
+  const p = v.slice(0, PREFIX)
+  const entry = byPrefix.get(p)
+  // pi-redact: the first value under a prefix is stored as it is.
+  if (entry === undefined) {
+    byPrefix.set(p, v)
+    return true
   }
-  // pi-redact: a power of two of 32-bit words, two or more for each prefix.
+  if (typeof entry === 'string') {
+    if (entry !== v) byPrefix.set(p, { lengths: entry.length === v.length ? [v.length] : entry.length > v.length ? [entry.length, v.length] : [v.length, entry.length], values: new Set([entry, v]) })
+    return false
+  }
+  if (!entry.lengths.includes(v.length)) {
+    let at = entry.lengths.length
+    while (at > 0 && entry.lengths[at - 1]! < v.length) at--
+    entry.lengths.splice(at, 0, v.length)
+  }
+  entry.values.add(v)
+  return false
+}
+
+// pi-redact: the bit table for a set of prefixes (#20), the second half of
+// buildEchoIndex() as a function, so that addToEchoIndex() can make the
+// table again when it grows. A power of two of 32-bit words, two or more for
+// each prefix.
+function prefixBits(byPrefix: Map<string, string | ByLength>): Int32Array {
   let words = 1024
   while (words < 2 * byPrefix.size) words *= 2
   const bits = new Int32Array(words)
   const mask = words - 1
-  for (const [p, entry] of byPrefix) {
-    if (typeof entry !== 'string') entry.lengths.sort((a, b) => b - a)
+  for (const p of byPrefix.keys()) {
     const h = prefixHash(p, 0)
     bits[(h >>> 5) & mask]! |= (1 << (h & 31)) | (1 << (h >>> 27))
   }
+  return bits
+}
+
+function buildEchoIndex(values: Iterable<string>): EchoIndex {
+  const byPrefix = new Map<string, string | ByLength>()
+  for (const v of values) indexValue(byPrefix, v)
+  const bits = prefixBits(byPrefix)
   // 31 to the power PREFIX - 1, to take the oldest character out of the hash.
   let top = 1
   for (let i = 0; i < PREFIX - 1; i++) top = Math.imul(top, 31) >>> 0
-  return { bits, mask, byPrefix, top }
+  return { bits, mask: bits.length - 1, byPrefix, top }
+}
+
+// pi-redact: adds values to an index that is in use (#20), so that a new
+// value costs the same whatever the number of values before it. Each value
+// goes under its prefix, and a new prefix sets its two bits in the table.
+// When the table then holds fewer than two words for each prefix, it is
+// made again from the prefixes, once, at the size buildEchoIndex() gives it
+// (twice the size or more). The size doubles each time, so the cost for
+// each value stays constant on average. The index is then the one that
+// buildEchoIndex() makes from the same values, table size and all.
+function addToEchoIndex(ix: EchoIndex, values: string[]): void {
+  for (const v of values) {
+    if (!indexValue(ix.byPrefix, v)) continue
+    const h = prefixHash(v, 0)
+    ix.bits[(h >>> 5) & ix.mask]! |= (1 << (h & 31)) | (1 << (h >>> 27))
+  }
+  if (ix.bits.length < 2 * ix.byPrefix.size) {
+    ix.bits = prefixBits(ix.byPrefix)
+    ix.mask = ix.bits.length - 1
+  }
 }
 
 function rehideKnown(text: string): string {
   if (echo.size === 0 || text.length < PREFIX) return text
-  return rehideWith(text, (echoIndex ??= buildEchoIndex(echo)))
+  // pi-redact: the index is built once and then added to, see echoNew.
+  if (!echoIndex) echoIndex = buildEchoIndex(echo)
+  else if (echoNew.length > 0) {
+    addToEchoIndex(echoIndex, echoNew)
+    echoNew.length = 0
+  }
+  return rehideWith(text, echoIndex)
 }
 
 // The values minted in one scan, hidden at their other spots in it. A few
