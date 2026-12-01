@@ -44,6 +44,7 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - hide `password: x` in two more places (#20): later on a line before a `#` or `//` comment (after a word, a `,` or a `;`), and in quotes after a Markdown bold key (`**password:** "x"`)
 - keep a git range from a name that starts with `eyJ` to a dotted name (#20; `git log eyJsonParser..release-2026.1.candidate`): two dots after an `eyJ` word start a JWE only when the word is a JWE header, one that names an `enc`
 - scrub a text that hides many values in half the time (#20; the 8 MB `password lines` timing case), with the same values hidden and kept under the same placeholders: a short value's placeholder hash is computed in place (shaBlock), the index of hidden values is a bit table and its scan a function of its own (EchoIndex, nextPrefix), and ten password patterns are not run on a text that lacks a character they need (holds)
+- add a newly hidden value to the index of hidden values in place (#20; echoNew, addToEchoIndex), no longer a rebuild of the whole index at the next scrub: 20,000 one-line scrubs that each hide a new value took 48 s and take 0.5 s, with the same values found at the same places; the bit table doubles when it holds fewer than two words for each prefix
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)
