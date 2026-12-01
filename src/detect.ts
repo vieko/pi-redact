@@ -847,10 +847,23 @@ function isFlagProse(head: string, quote: string, v: string): boolean {
   if (quote !== '' || head.endsWith('=')) return false
   return FLAG_PROSE.has(/[.,;:)]$/.test(v) ? v.slice(0, -1) : v)
 }
+// pi-redact: CLI_USERPASS, MYSQL_P, GH_SECRET and SMB_USER always match once
+// they have found their command, as CMD_PW does (see the comment there), so a
+// long line is read once and not once per command name on it (#20: `mysql `
+// 50,000 times on one line took about 9 s). Each had the shape
+// `(<command><gap><flag>)(<value>)`, which failed only at the end of the line
+// when a command had no flag, and began again at the next command name. Now
+// group 1 is the command and the gap, and the match ends at the first of: the
+// flag (group 2) with its value (the last group; it is hidden), a `|`, `;`,
+// `&` or newline, or the end of the text (the groups after the first are
+// unset, and the text is put back as it was). The same values are hidden and
+// kept as before. In CLI_USERPASS and MYSQL_P the flag may still be the first
+// word of the next line (`\s` before it): that is tried before the newline
+// ends the match.
 const CLI_USERPASS =
-  /(\b(?:curl|wget|http|https|xh|httpie|lftp|ftp)\b[^\n|;&]*?\s(?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)["']?[^\s:"'$]+:)(?!\$)([^\s"'`]{3,200})/g
+  /(\b(?:curl|wget|http|https|xh|httpie|lftp|ftp)\b[^\n|;&]*?)(?:(\s(?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)["']?[^\s:"'$]+:)(?!\$)([^\s"'`]{3,200})|(?=[\n|;&])|$)/g
 const MYSQL_P =
-  /(\b(?:mysql(?:dump|admin|import|sh|check|slap|binlog)?|mariadb(?:-dump|-admin)?)\b[^\n|;&]*?\s-p)(?!\$)([^\s`-][^\s`]{2,200})/g
+  /(\b(?:mysql(?:dump|admin|import|sh|check|slap|binlog)?|mariadb(?:-dump|-admin)?)\b[^\n|;&]*?)(?:(\s-p)(?!\$)([^\s`-][^\s`]{2,200})|(?=[\n|;&])|$)/g
 const PGPASS =
   /^((?:\*|[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):(?:\d{1,5}|\*):(?![0-9]+:)[A-Za-z0-9_$*.-]+:[A-Za-z0-9_$*.@-]+:)(?!\/\/)(\S{3,200})$/gm
 // pi-redact: six groups of two hex digits are a MAC address, not an IP
@@ -858,7 +871,10 @@ const PGPASS =
 const MAC = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/
 const NETRC =
   /((?:^|\n)[ \t]*(?:machine[ \t]+\S+|default)(?:\s+(?:login|account|port)[ \t]+\S+)*\s+password[ \t]+)(\S{3,200})(?=[ \t]*(?:\r?\n|$)|\s+(?:machine|default|login|account|macdef)\b)/g
-const GH_SECRET = /(\bgh[ \t]+secret[ \t]+set\b[^\n;&|]*?[ \t](?:-b|--body)(?:[ \t]+|=)(["']?))([^\s"']{3,400})(?=\2)/g
+// pi-redact: always matches at its command, so a long line is read once; see
+// CLI_USERPASS.
+const GH_SECRET =
+  /(\bgh[ \t]+secret[ \t]+set\b[^\n;&|]*?)(?:([ \t](?:-b|--body)(?:[ \t]+|=)(["']?))([^\s"']{3,400})(?=\3)|(?=[\n;&|])|$)/g
 // Short password flags that only mean a password for one command:
 // `sshpass -p`, `docker login -p`, `mongosh -p`, `7z -pPW`, `sqlcmd -P`,
 // `zip -P`, `redis-cli -a`, `ldapsearch -w`. Each is anchored at its command.
@@ -897,7 +913,9 @@ const SSH_KEYGEN_PW = /([ \t]-[NP][ \t]+(["']?))(?![$-])([^\s"']{3,200})\2/g
 // `openssl ... -passout pass:PW`, `smbclient -U user%PW`, `htpasswd -b file
 // user PW`, `rabbitmqctl add_user user PW`.
 const OPENSSL_PASS = /(-pass(?:in|out)?[ \t]+pass:)([^\s"']{3,200})/g
-const SMB_USER = /(\bsmbclient\b[^\n|;&]*?[ \t]-U[ \t]+["']?[^\s%"']+%)([^\s"']{3,200})/g
+// pi-redact: always matches at its command, so a long line is read once; see
+// CLI_USERPASS.
+const SMB_USER = /(\bsmbclient\b[^\n|;&]*?)(?:([ \t]-U[ \t]+["']?[^\s%"']+%)([^\s"']{3,200})|(?=[\n|;&])|$)/g
 const HTPASSWD = /(\bhtpasswd[ \t]+-[a-zA-Z]*b[a-zA-Z]*[ \t]+(?:-[a-zA-Z]+[ \t]+)*\S+[ \t]+\S+[ \t]+)(["']?)([^\s"']{3,200})\2/g
 // pi-redact: not after a dot, so prose about a ".NET user" is left.
 const NET_USER = /((?<!\.)\bnet[ \t]+user[ \t]+(?:"[^"\n]{1,64}"|\S+)[ \t]+)(["']?)((?!\/)[^\s"'*]{3,200})\2/gi
@@ -1327,13 +1345,23 @@ function scrubCommandLines(text: string, cfg: Config): string {
     })
   }
   if (/\s-(?:u|U|-user|-proxy-user)\b/.test(out)) {
-    out = out.replace(CLI_USERPASS, (m, head: string, v: string) => (DIGITS_ONLY.test(v) ? m : pairOut(cfg, head, v)))
+    // pi-redact: a match with no value is a command that has no flag, and is
+    // put back as it was; see CLI_USERPASS.
+    out = out.replace(CLI_USERPASS, (m, cmd: string, flag?: string, v?: string) =>
+      v === undefined || DIGITS_ONLY.test(v) ? m : pairOut(cfg, cmd + (flag ?? ''), v),
+    )
   }
-  if (/mysql|mariadb/.test(out)) out = out.replace(MYSQL_P, (_m, head: string, v: string) => pairOut(cfg, head, v))
+  // pi-redact: a match with no value is put back; see CLI_USERPASS.
+  if (/mysql|mariadb/.test(out)) {
+    out = out.replace(MYSQL_P, (m, cmd: string, flag?: string, v?: string) => (v === undefined ? m : pairOut(cfg, cmd + (flag ?? ''), v)))
+  }
   // pi-redact: a MAC address alone on a line has the five fields of a .pgpass line.
   if (out.includes(':')) out = out.replace(PGPASS, (m, head: string, v: string) => (MAC.test(m) ? m : pairOut(cfg, head, v)))
   if (out.includes('password')) out = out.replace(NETRC, (_m, head: string, v: string) => pairOut(cfg, head, v))
-  if (out.includes('gh')) out = out.replace(GH_SECRET, (_m, head: string, _q: string, v: string) => pairOut(cfg, head, v))
+  // pi-redact: a match with no value is put back; see CLI_USERPASS.
+  if (out.includes('gh')) {
+    out = out.replace(GH_SECRET, (m, cmd: string, flag?: string, _q?: string, v?: string) => (v === undefined ? m : pairOut(cfg, cmd + (flag ?? ''), v)))
+  }
   if (CMD_PW_GATE.test(out)) {
     // pi-redact: a match with no value is a command that has no password
     // flag, and is put back as it was; see CMD_PW.
@@ -1346,7 +1374,10 @@ function scrubCommandLines(text: string, cfg: Config): string {
     out = out.replace(SSH_KEYGEN, (cmd) => cmd.replace(SSH_KEYGEN_PW, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q)))
   }
   if (out.includes('pass:')) out = out.replace(OPENSSL_PASS, (_m, head: string, v: string) => pairOut(cfg, head, v))
-  if (out.includes('smbclient')) out = out.replace(SMB_USER, (_m, head: string, v: string) => pairOut(cfg, head, v))
+  // pi-redact: a match with no value is put back; see CLI_USERPASS.
+  if (out.includes('smbclient')) {
+    out = out.replace(SMB_USER, (m, cmd: string, flag?: string, v?: string) => (v === undefined ? m : pairOut(cfg, cmd + (flag ?? ''), v)))
+  }
   if (out.includes('htpasswd')) out = out.replace(HTPASSWD, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q))
   if (/net[ \t]+user/i.test(out)) out = out.replace(NET_USER, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q))
   if (out.includes('rabbitmqctl')) out = out.replace(RABBIT_USER, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q))
