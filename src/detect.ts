@@ -601,6 +601,17 @@ const JWE_DIRECT = new RegExp(
   word('eyJ', String.raw`[A-Za-z0-9_-]{8,4096}\.\.[A-Za-z0-9_-]{8,64}\.[A-Za-z0-9_-]{1,16384}\.[A-Za-z0-9_-]{8,128}(?![A-Za-z0-9_-])`, 'A-Za-z0-9_-'),
   'g',
 )
+// pi-redact: a JWE compact token with an empty ciphertext (an empty
+// plaintext, or a detached one): `<header>.<key>.<iv>..<tag>` and, with
+// `alg: dir`, `<header>..<iv>..<tag>`. DOTTED ends at the `..` before the
+// tag and JWE_DIRECT wants a ciphertext, so the auth tag stayed on screen
+// (and the IV too, when the key part was empty). The caller takes the match
+// only when the header is a JWE header. Each part ends at a `.`, so the
+// match is linear, and word() keeps it to one starting point per run.
+const JWE_NO_TEXT = new RegExp(
+  word('eyJ', String.raw`[A-Za-z0-9_-]{8,4096}\.(?:[A-Za-z0-9_-]{8,4096})?\.[A-Za-z0-9_-]{8,64}\.\.[A-Za-z0-9_-]{8,128}(?![A-Za-z0-9_-])`, 'A-Za-z0-9_-'),
+  'g',
+)
 
 // The password inside a connection string: postgres://user:PASSWORD@host.
 // The user may be empty (redis://:pw@host), and the password may hold `/` or
@@ -1687,7 +1698,12 @@ export function scrubSecrets(text: string, cfg: Config): string {
     // several placeholders, with short pieces left in the clear.
     // pi-redact: a JWE with an empty key part before that, whole, for the
     // same reason: its header is the same in every token of one issuer.
-    const jwe = text.includes('eyJ') && text.includes('..') ? text.replace(JWE_DIRECT, (m) => (cfg.allow.has(m) ? m : mint('SECRET', m))) : text
+    // pi-redact: a JWE with an empty ciphertext before both, whole. Two
+    // dots are common in other text (`a..b.c..d`, a git range), so the
+    // header must be a JWE header: it names an `enc`.
+    const dots = text.includes('eyJ') && text.includes('..')
+    const bare = dots ? text.replace(JWE_NO_TEXT, (m) => (cfg.allow.has(m) || !isJweHeader(m.slice(0, m.indexOf('.'))) ? m : mint('SECRET', m))) : text
+    const jwe = dots ? bare.replace(JWE_DIRECT, (m) => (cfg.allow.has(m) ? m : mint('SECRET', m))) : bare // pi-redact: reads `bare`, was `text`
     let out = jwe.includes('eyJ') ? jwe.replace(DOTTED, (m) => scrubJwtChain(m, cfg)) : jwe // pi-redact: reads `jwe`, was `text`
     out = rehideKnown(out)
     out = parkOpaque(out)
