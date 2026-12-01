@@ -597,6 +597,9 @@ const DOTTED = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+/g
 // and the ciphertext were hidden apart and the IV and the tag stayed on
 // screen. Each part ends at a `.`, so the match is linear, and word() keeps
 // it to one starting point per run.
+// pi-redact: the caller takes the match only when the header is a JWE
+// header, so that a git range (`eyJsonParser..release-2026.1.candidate`)
+// is kept.
 const JWE_DIRECT = new RegExp(
   word('eyJ', String.raw`[A-Za-z0-9_-]{8,4096}\.\.[A-Za-z0-9_-]{8,64}\.[A-Za-z0-9_-]{1,16384}\.[A-Za-z0-9_-]{8,128}(?![A-Za-z0-9_-])`, 'A-Za-z0-9_-'),
   'g',
@@ -1837,7 +1840,11 @@ export function scrubSecrets(text: string, cfg: Config): string {
     // header must be a JWE header: it names an `enc`.
     const dots = text.includes('eyJ') && text.includes('..')
     const bare = dots ? text.replace(JWE_NO_TEXT, (m) => (cfg.allow.has(m) || !isJweHeader(m.slice(0, m.indexOf('.'))) ? m : mint('SECRET', m))) : text
-    const jwe = dots ? bare.replace(JWE_DIRECT, (m) => (cfg.allow.has(m) ? m : mint('SECRET', m))) : bare // pi-redact: reads `bare`, was `text`
+    // pi-redact: JWE_DIRECT reads the header too, as JWE_NO_TEXT does. A git
+    // range from a name that starts with `eyJ` to a dotted name has the same
+    // layout (`git log eyJsonParser..release-2026.1.candidate`) and was
+    // hidden as a JWE. Its left side is a branch name, not a JWE header.
+    const jwe = dots ? bare.replace(JWE_DIRECT, (m) => (cfg.allow.has(m) || !isJweHeader(m.slice(0, m.indexOf('.'))) ? m : mint('SECRET', m))) : bare // pi-redact: reads `bare`, was `text`
     let out = jwe.includes('eyJ') ? jwe.replace(DOTTED, (m) => scrubJwtChain(m, cfg)) : jwe // pi-redact: reads `jwe`, was `text`
     out = rehideKnown(out)
     out = parkOpaque(out)
