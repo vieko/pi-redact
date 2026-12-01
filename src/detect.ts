@@ -722,6 +722,25 @@ const COMMENT_PASSWORD = new RegExp(
 // as ENV_PASS judges it at the end of a line: the digits in
 // `DB_PASS=<digits> # rotated` are a password, not a count.
 const ENV_PASS_KEY = /^[A-Z0-9_]*_PASS$/
+// pi-redact: the keys of WORD_PASSWORD and LIST_PASSWORD with a comment
+// after the value (#20): `- name: db  password: x  // old`,
+// `user: deploy, password: x # prod`. COMMENT_PASSWORD is anchored at the
+// start of the line and those two only take a value that ends the line or
+// the item, so a comment kept a password later on a line on screen. Only
+// `:` is read: after `=`, KV_PASSWORD already takes `password=x # rotated`
+// anywhere on a line. The second group is empty after a `,` or `;` and unset
+// after a word. The key starts where a run of key characters starts (the
+// character before it is a blank, a `,` or a `;`), so one start per run, and
+// every repeat before the value is bounded: nothing unbounded stands before
+// the key. The two one-character tests come first, so the bounded look back
+// over the blanks runs once per run and not at each blank.
+const MID_COMMENT_PASSWORD = new RegExp(
+  String.raw`((?<=[ \t,;])(?=[A-Za-z0-9._-])(?:(?<=[,;][ \t]{0,40})()|(?<=[A-Za-z0-9][ \t]{1,40}))([A-Za-z0-9._-]{0,80}${PW_WORD}|(?:[A-Za-z0-9._-]{0,80}[_.-])?${SHORT_PW})[ \t]{0,40}:[ \t]{0,40})([^\s"'#;][^\s"';]{2,199})(?=${COMMENT})`,
+  'gi',
+)
+// pi-redact: a short name with no prefix (#20). After a word it is prose
+// (`first pass: 3.2s # warm`), as in WORD_PASSWORD.
+const BARE_SHORT_KEY = new RegExp(String.raw`^${SHORT_PW}$`, 'i')
 // pi-redact: the same keys as a Markdown bold label (#20): `**password:** x`,
 // `**Password**: x`, `- **db password:** x`, also with `__`. No other form
 // reads a key between the marks. Up to three words may stand before the key
@@ -731,8 +750,14 @@ const ENV_PASS_KEY = /^[A-Z0-9_]*_PASS$/
 // is left. One start per run of marks (the lookbehind), and every repeat
 // before the value is bounded, so a long run of marks, words or key
 // characters costs a fixed amount per start.
+// pi-redact: the value may also be one word in quotes (#20):
+// `**Password:** "x"`, `**db password:** 'x'`. The bare form stops at a
+// quote, so the password stayed on screen. Groups 4 and 5 are the quote and
+// the word in it; the quotes stay and the word is judged like a bare one.
+// A blank inside the quotes is prose (`"see the vault"`): no match. The word
+// is bounded and ends at the first quote of its kind.
 const BOLD_PASSWORD = new RegExp(
-  String.raw`((?<![\w*])(\*\*|__)((?:[A-Za-z0-9._-]{1,40}[ \t]{1,4}){0,3}?[A-Za-z0-9._-]{0,40}(?:${PW_WORD}|[_.-]${SHORT_PW}))[ \t]{0,4}(?::\2|\2[ \t]{0,4}:)[ \t]{0,40})([^\s"'#;][^\s"';]{2,199})(?=[ \t]*\r?$|${COMMENT})`,
+  String.raw`((?<![\w*])(\*\*|__)((?:[A-Za-z0-9._-]{1,40}[ \t]{1,4}){0,3}?[A-Za-z0-9._-]{0,40}(?:${PW_WORD}|[_.-]${SHORT_PW}))[ \t]{0,4}(?::\2|\2[ \t]{0,4}:)[ \t]{0,40})(?:(["'])((?:(?!\4)\S){3,200})\4|([^\s"'#;][^\s"';]{2,199})(?=[ \t]*\r?$|${COMMENT}))`,
   'gim',
 )
 // pi-redact: a Markdown code span around the value of a bold label (#20):
@@ -1397,10 +1422,33 @@ function scrubAssignments(text: string, cfg: Config): string {
     out = out.replace(COMMENT_PASSWORD, (m, head: string, key: string, sep: string, v: string) =>
       sep === ':' && PROSE_VALUE.test(v) ? m : value(head, ENV_PASS_KEY.test(key) ? '' : key, v),
     )
+    // pi-redact: the same key later on a line, before a comment (#20). What
+    // is kept is what WORD_PASSWORD and LIST_PASSWORD keep at the end of a
+    // line: a prose value, and after a word a declaration and a short name
+    // with no prefix. After a `,` or `;` the line may be code, so a value
+    // with an opening bracket (a call, an index, a type: `Optional[str]):`)
+    // and a plain name before the bracket that closes the list are kept;
+    // that bracket stays outside the placeholder. A value that starts with a
+    // placeholder was taken by an earlier pass.
+    out = out.replace(MID_COMMENT_PASSWORD, (m, head: string, list: string | undefined, key: string, v: string, offset: number, whole: string) => {
+      if (PROSE_VALUE.test(v) || v.startsWith('[REDACTED-')) return m
+      if (list === undefined) {
+        if (BARE_SHORT_KEY.test(key) || DECLARATION.test(whole.slice(Math.max(0, offset - 56), offset).trimEnd())) return m
+        return value(head, key, v)
+      }
+      if (/[(\[{]/.test(v)) return m
+      const close = /[)}\]]{1,8}$/.exec(v.slice(3))?.[0] ?? ''
+      const core = v.slice(0, v.length - close.length)
+      return close && /^[A-Za-z_$][\w$.]*$/.test(core) ? m : value(head, key, core, close)
+    })
     // pi-redact: a word in `_` marks after a bold label (#20) is Markdown
     // italic, so it is prose too: `**Password:** _redacted_`.
-    out = out.replace(BOLD_PASSWORD, (m, head: string, _mark: string, key: string, v: string) => {
+    // pi-redact: a word in quotes after a bold label (#20) is judged the
+    // same way, and the quotes stay around the placeholder.
+    out = out.replace(BOLD_PASSWORD, (m, head: string, _mark: string, key: string, quote: string | undefined, quoted: string | undefined, bare: string | undefined) => {
+      const v = quoted ?? bare!
       if (PROSE_VALUE.test(v) || PROSE_VALUE.test(v.replace(/^_{1,2}|_{1,2}$/g, ''))) return m
+      if (quote) return value(head + quote, key, v, quote)
       const span = v.match(CODE_SPAN)
       return span ? value(head + '`', key, span[1]!, '`') : value(head, key, v)
     })

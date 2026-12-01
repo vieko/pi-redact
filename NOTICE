@@ -37,6 +37,7 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - hide a JWE with an empty ciphertext (#20) as one value: `<header>.<key>.<iv>..<tag>` and `<header>..<iv>..<tag>`, when the header names an `enc`
 - keep a word of prose after a password flag (#20): `--password only when`,
   `-storepass or -keypass flag`; a closed list of function words and flag nouns
+- hide `password: x` in two more places (#20): later on a line before a `#` or `//` comment (after a word, a `,` or a `;`), and in quotes after a Markdown bold key (`**password:** "x"`)
 - keep a git range from a name that starts with `eyJ` to a dotted name (#20; `git log eyJsonParser..release-2026.1.candidate`): two dots after an `eyJ` word start a JWE only when the word is a JWE header, one that names an `enc`
 
 In test/detect.vendor.mts:
