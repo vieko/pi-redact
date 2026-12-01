@@ -777,8 +777,11 @@ function isStandIn(v: string): boolean {
 // Credentials on a command line: `--password x`, `curl -u user:pw`,
 // `mysql -pPW`, a .pgpass line, a .netrc entry, `gh secret set --body`.
 // pi-redact: `--passphrase` (gpg), `-storepass` and `-keypass` (keytool).
+// pi-redact: `(?:src|dest)?` before those two, for the source and destination
+// passwords of `keytool -importkeystore`: `-srcstorepass`, `-deststorepass`,
+// `-srckeypass`, `-destkeypass`. They were left on the command line.
 const CLI_FLAG =
-  /((?:^|\s)--?(?:password|passwd|pass|passphrase|storepass|keypass|api-key|apikey|api_key|token|client-secret|auth-token|access-token)(?:=|[ \t]+)(["']?))(?![$<{%])([^\s"'=-][^\s"']{2,200})\2/g
+  /((?:^|\s)--?(?:password|passwd|pass|passphrase|(?:src|dest)?(?:storepass|keypass)|api-key|apikey|api_key|token|client-secret|auth-token|access-token)(?:=|[ \t]+)(["']?))(?![$<{%])([^\s"'=-][^\s"']{2,200})\2/g
 const CLI_USERPASS =
   /(\b(?:curl|wget|http|https|xh|httpie|lftp|ftp)\b[^\n|;&]*?\s(?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)["']?[^\s:"'$]+:)(?!\$)([^\s"'`]{3,200})/g
 const MYSQL_P =
@@ -800,14 +803,20 @@ const CMD_PW_TOOLS: [cmd: string, flag: string][] = [
   [String.raw`sqlcmd|zip`, String.raw`-P[ \t]+`],
   [String.raw`redis-cli|valkey-cli`, String.raw`-a[ \t]+`],
   [String.raw`ldap[a-z]+`, String.raw`-w[ \t]+`],
-  // pi-redact: the new passphrase of `ssh-keygen -N`.
-  ['ssh-keygen', String.raw`-N[ \t]+`],
 ]
 const CMD_PW = CMD_PW_TOOLS.map(
   ([cmd, flag]) => new RegExp(String.raw`(\b(?:${cmd})\b[^\n|;&]*?[ \t]${flag}(["']?))(?![$-])([^\s"']{3,200})\2`, 'g'),
 )
-// pi-redact: ssh-keygen added.
-const CMD_PW_GATE = /sshpass|login|mongo|7z|sqlcmd|zip|redis-cli|valkey-cli|ldap|ssh-keygen/
+const CMD_PW_GATE = /sshpass|login|mongo|7z|sqlcmd|zip|redis-cli|valkey-cli|ldap/
+// pi-redact: the passphrases of ssh-keygen: `-N <new>`, and `-P <old>`, which
+// was left visible (`ssh-keygen -p -P <old> -N <new> -f key`). Read in two
+// steps and not as rows of CMD_PW_TOOLS (where `-N` was), so that both flags
+// of one command are hidden and a long line stays linear: SSH_KEYGEN takes a
+// command once, up to the end of its line or a `|`, `;`, `&`, and
+// SSH_KEYGEN_PW hides the value after each ` -N ` and ` -P ` in it. `-P` of
+// any other command (`rsync -P`, `cp -P`) is never read.
+const SSH_KEYGEN = /\bssh-keygen\b[^\n|;&]*/g
+const SSH_KEYGEN_PW = /([ \t]-[NP][ \t]+(["']?))(?![$-])([^\s"']{3,200})\2/g
 // `openssl ... -passout pass:PW`, `smbclient -U user%PW`, `htpasswd -b file
 // user PW`, `rabbitmqctl add_user user PW`.
 const OPENSSL_PASS = /(-pass(?:in|out)?[ \t]+pass:)([^\s"']{3,200})/g
@@ -1151,6 +1160,15 @@ function scrubKeyBlocks(text: string, cfg: Config): string {
   return out
 }
 
+// pi-redact: tells a JWE header from a JWT header, so that five parts are
+// taken as one token only for a JWE: a JWE header must name its content
+// encryption (`"enc"`), and a JWT (JWS) header has no such field. Only the
+// first 4096 bytes of the header are decoded, and the repeat is bounded.
+const JWE_ENC = /"enc"\s{0,8}:/
+function isJweHeader(header: string): boolean {
+  return JWE_ENC.test(decodeBase64Head(header, 4096))
+}
+
 // Walks the dot-separated parts of a run: a part holding `eyJ` and the two
 // parts after it are a JWT, when each is long enough.
 function scrubJwtChain(chain: string, cfg: Config): string {
@@ -1161,9 +1179,15 @@ function scrubJwtChain(chain: string, cfg: Config): string {
   while (k < segs.length) {
     const i = k + 2 < segs.length ? segs[k]!.indexOf('eyJ') : -1
     if (i >= 0 && segs[k]!.length - i >= 11 && segs[k + 1]!.length >= 8 && segs[k + 2]!.length >= 8) {
-      const jwt = `${segs[k]!.slice(i)}.${segs[k + 1]}.${segs[k + 2]}`
+      // pi-redact: a JWE compact token with a key part (`alg: A256KW`,
+      // RSA-OAEP): `<header>.<encrypted key>.<iv>.<ciphertext>.<tag>`. Its
+      // first three parts were hidden as a JWT, and the auth tag stayed on
+      // screen. When the header is a JWE header, the ciphertext and the tag
+      // (or what is left of them in a cut token) belong to the same value.
+      const parts = k + 3 < segs.length && isJweHeader(segs[k]!.slice(i)) ? Math.min(5, segs.length - k) : 3
+      const jwt = `${segs[k]!.slice(i)}.${segs.slice(k + 1, k + parts).join('.')}` // pi-redact: was the three parts, written out
       out.push(segs[k]!.slice(0, i) + (cfg.allow.has(jwt) ? jwt : mint('SECRET', jwt)))
-      k += 3
+      k += parts // pi-redact: was `k += 3`
     } else if (k + 2 === segs.length && segs[k]!.startsWith('eyJ') && segs[k]!.length >= 11 && segs[k + 1]!.startsWith('eyJ') && segs[k + 1]!.length >= 8) {
       // pi-redact: a JWT cut after its payload (a truncated description).
       // Hidden as one value, so its header does not become a known value
@@ -1215,8 +1239,9 @@ function urlParamSecret(raw: string, cfg: Config): boolean {
 
 function scrubCommandLines(text: string, cfg: Config): string {
   let out = text
-  // pi-redact: storepass and keypass added.
-  if (/-(?:pass|api|token|client|auth|access|storepass|keypass)/.test(out)) {
+  // pi-redact: storepass and keypass added, and the same two after `src` or
+  // `dest`, or the keytool -importkeystore flags never reach CLI_FLAG.
+  if (/-(?:pass|api|token|client|auth|access|(?:src|dest)?(?:storepass|keypass))/.test(out)) {
     out = out.replace(CLI_FLAG, (m, head: string, quote: string, v: string) => {
       if (/^[A-Z][A-Z0-9_]*$/.test(v) || /^[A-Za-z_]+=/.test(v) || /^[A-Za-z]+(?:[-_][A-Za-z]+)+$/.test(v)) return m
       return pairOut(cfg, head, v, quote)
@@ -1232,6 +1257,10 @@ function scrubCommandLines(text: string, cfg: Config): string {
   if (out.includes('gh')) out = out.replace(GH_SECRET, (_m, head: string, _q: string, v: string) => pairOut(cfg, head, v))
   if (CMD_PW_GATE.test(out)) {
     for (const re of CMD_PW) out = out.replace(re, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q))
+  }
+  // pi-redact: ssh-keygen -N and -P, see SSH_KEYGEN.
+  if (out.includes('ssh-keygen')) {
+    out = out.replace(SSH_KEYGEN, (cmd) => cmd.replace(SSH_KEYGEN_PW, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q)))
   }
   if (out.includes('pass:')) out = out.replace(OPENSSL_PASS, (_m, head: string, v: string) => pairOut(cfg, head, v))
   if (out.includes('smbclient')) out = out.replace(SMB_USER, (_m, head: string, v: string) => pairOut(cfg, head, v))
