@@ -1116,6 +1116,15 @@ function scrubKeyBlocks(text: string, cfg: Config): string {
   return out
 }
 
+// pi-redact: tells a JWE header from a JWT header, so that five parts are
+// taken as one token only for a JWE: a JWE header must name its content
+// encryption (`"enc"`), and a JWT (JWS) header has no such field. Only the
+// first 4096 bytes of the header are decoded, and the repeat is bounded.
+const JWE_ENC = /"enc"\s{0,8}:/
+function isJweHeader(header: string): boolean {
+  return JWE_ENC.test(decodeBase64Head(header, 4096))
+}
+
 // Walks the dot-separated parts of a run: a part holding `eyJ` and the two
 // parts after it are a JWT, when each is long enough.
 function scrubJwtChain(chain: string, cfg: Config): string {
@@ -1126,9 +1135,15 @@ function scrubJwtChain(chain: string, cfg: Config): string {
   while (k < segs.length) {
     const i = k + 2 < segs.length ? segs[k]!.indexOf('eyJ') : -1
     if (i >= 0 && segs[k]!.length - i >= 11 && segs[k + 1]!.length >= 8 && segs[k + 2]!.length >= 8) {
-      const jwt = `${segs[k]!.slice(i)}.${segs[k + 1]}.${segs[k + 2]}`
+      // pi-redact: a JWE compact token with a key part (`alg: A256KW`,
+      // RSA-OAEP): `<header>.<encrypted key>.<iv>.<ciphertext>.<tag>`. Its
+      // first three parts were hidden as a JWT, and the auth tag stayed on
+      // screen. When the header is a JWE header, the ciphertext and the tag
+      // (or what is left of them in a cut token) belong to the same value.
+      const parts = k + 3 < segs.length && isJweHeader(segs[k]!.slice(i)) ? Math.min(5, segs.length - k) : 3
+      const jwt = `${segs[k]!.slice(i)}.${segs.slice(k + 1, k + parts).join('.')}` // pi-redact: was the three parts, written out
       out.push(segs[k]!.slice(0, i) + (cfg.allow.has(jwt) ? jwt : mint('SECRET', jwt)))
-      k += 3
+      k += parts // pi-redact: was `k += 3`
     } else if (k + 2 === segs.length && segs[k]!.startsWith('eyJ') && segs[k]!.length >= 11 && segs[k + 1]!.startsWith('eyJ') && segs[k + 1]!.length >= 8) {
       // pi-redact: a JWT cut after its payload (a truncated description).
       // Hidden as one value, so its header does not become a known value
