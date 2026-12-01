@@ -37,6 +37,7 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - hide a JWE with an empty ciphertext (#20) as one value: `<header>.<key>.<iv>..<tag>` and `<header>..<iv>..<tag>`, when the header names an `enc`
 - keep a word of prose after a password flag (#20): `--password only when`,
   `-storepass or -keypass flag`; a closed list of function words and flag nouns
+- hide `password: x` in two more places (#20): later on a line before a `#` or `//` comment (after a word, a `,` or a `;`), and in quotes after a Markdown bold key (`**password:** "x"`)
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)
