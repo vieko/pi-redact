@@ -24,6 +24,7 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - keep MAC addresses, prose about a ".NET user", the value after a data key
   or a word that only ends in "key" (`partition_key`, `monkey`), and a cache
   key after a bare `key:` (`node-cache-Linux-x64-npm-<hex>`)
+- hide `password: x` in three more places (#20): a line start before `, more`, after a word, after a quote
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)

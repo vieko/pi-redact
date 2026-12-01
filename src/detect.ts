@@ -657,6 +657,41 @@ const LIST_PASSWORD = new RegExp(
   String.raw`([,;][ \t]*([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*:[ \t]*)([^\s"'#;,][^\s"';,]{2,199}?)(?=([)}\]]{0,8})[ \t]*(?:([,;])|\r?$))`,
   'gim',
 )
+// pi-redact: the same keys at the start of a line, with more text after the
+// value (`password: x, user: deploy`). STRONG_LINE only takes a value that
+// ends the line. The value is one word that ends at a `,` or `;` with text
+// after it. It holds no opening bracket, so a call or an index
+// (`hash(pw, salt)`, `parts[1]`) is not cut in two. One start per line.
+const LINE_ITEM_PASSWORD = new RegExp(
+  String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*:[ \t]*)([^\s"'#;,(\[{][^\s"';,(\[{]{2,199})(?=[ \t]*[,;][ \t]*\S)`,
+  'gim',
+)
+// pi-redact: the same keys after a word (`the db password: x`). The value is
+// one word that ends the line, so `the password: see the vault` is left. A
+// short name needs a prefix here (`db_pass`): `first pass: 3.2s` is prose.
+// The match starts at the last character of the word before the blanks, so
+// a run of blanks or of key characters is walked from one place only.
+const WORD_PASSWORD = new RegExp(
+  String.raw`([A-Za-z0-9][ \t]+([A-Za-z0-9._-]*${PW_WORD}|[A-Za-z0-9._-]*[_.-]${SHORT_PW})[ \t]*:[ \t]*)([^\s"'#;][^\s"';]{2,199})(?=[ \t]*\r?$)`,
+  'gim',
+)
+// pi-redact: what keeps a value of these two forms on screen. Letters with
+// only `-`, `_`, `.`, `/` or `'` between them are prose, in brackets or
+// Markdown marks or not (`invalid password: mismatch`, `case-sensitive`,
+// `(optional)`, `n/a`), and so is a link. After a word, a declaration is
+// code (`let password: Uint8Array`).
+const PROSE_VALUE = /^[(\[`*]{0,2}[A-Za-z][A-Za-z_.\/'-]*[)\]`*]{0,2}[,:]?$|^[a-z][a-z0-9+.-]*:\/\//i
+const DECLARATION = /(?<![\w$])(?:const|let|var|val|private|public|protected|readonly|static|pub|mut|final|declare)$/
+// pi-redact: the same keys right after a quote, with the value in the other
+// kind of quote or in an escaped one: `echo 'password="x"'`,
+// `echo "password='x'"`, `"password=\"x\""`. STRONG_QUOTED reads the first
+// quote as one around the key. The key is inside a string here, so the value
+// cannot hold the quote that opened the string: `'password="' + pw + '"'` is
+// left. One start per quote; the value is bounded as in STRONG_QUOTED.
+const INNER_QUOTED = new RegExp(
+  String.raw`((["'])((?:[A-Za-z0-9._-]*[_.-]|pg)?${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*[:=][ \t]*)(?!\2)(\\?["'])((?:(?!\2)[^\n]){3,200}?(?=${QUOTE_END})|(?:(?!\2)[^\n]){3,200}?)\4`,
+  'gi',
+)
 // `DB_PASS=`: upper case with a separator only, so prose `Pass:` is left.
 const ENV_PASS = /^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?()[A-Z0-9_]*_PASS[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})[ \t]*$/gm
 // A Gmail app password written unquoted: four groups of four letters.
@@ -1230,6 +1265,16 @@ function scrubAssignments(text: string, cfg: Config): string {
     out = out.replace(LIST_PASSWORD, (m, head: string, key: string, v: string, close: string, sep?: string) =>
       (close || sep) && /^[A-Za-z_$][\w$.]*$/.test(v) ? m : value(head, key, v),
     )
+    // pi-redact: three more places for the key (#20): the start of a line
+    // with more text after the value, after a word, and right after a quote.
+    // A plain name before the `,` is code, as in LIST_PASSWORD.
+    out = out.replace(LINE_ITEM_PASSWORD, (m, head: string, key: string, v: string) =>
+      /^[A-Za-z_$][\w$.]*$/.test(v) || PROSE_VALUE.test(v) ? m : value(head, key, v),
+    )
+    out = out.replace(WORD_PASSWORD, (m, head: string, key: string, v: string, offset: number, whole: string) =>
+      PROSE_VALUE.test(v) || DECLARATION.test(whole.slice(Math.max(0, offset - 15), offset + 1)) ? m : value(head, key, v),
+    )
+    out = out.replace(INNER_QUOTED, (_m, head: string, _q: string, key: string, quote: string, v: string) => value(head + quote, key, v, quote))
     out = out.replace(ENV_PASS, (_m, head: string, _k: string, v: string) => value(head, '', v))
     out = out.replace(BLOCK_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
     out = out.replace(KV_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
