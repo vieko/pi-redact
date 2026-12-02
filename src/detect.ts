@@ -1095,21 +1095,40 @@ function isFlagProse(head: string, quote: string, v: string): boolean {
   if (quote !== '' || head.endsWith('=')) return false
   return FLAG_PROSE.has(/[.,;:)]$/.test(v) ? v.slice(0, -1) : v)
 }
-// pi-redact: CLI_USERPASS, MYSQL_P, GH_SECRET and SMB_USER always match once
-// they have found their command, as CMD_PW does (see the comment there), so a
-// long line is read once and not once per command name on it (#20: `mysql `
-// 50,000 times on one line took about 9 s). Each had the shape
+// pi-redact: MYSQL_P, GH_SECRET and SMB_USER always match once they have found
+// their command, as CMD_PW does (see the comment there), so a long line is
+// read once and not once per command name on it (#20: `mysql ` 50,000 times
+// on one line took about 9 s). Each had the shape
 // `(<command><gap><flag>)(<value>)`, which failed only at the end of the line
 // when a command had no flag, and began again at the next command name. Now
 // group 1 is the command and the gap, and the match ends at the first of: the
 // flag (group 2) with its value (the last group; it is hidden), a `|`, `;`,
 // `&` or newline, or the end of the text (the groups after the first are
 // unset, and the text is put back as it was). The same values are hidden and
-// kept as before. In CLI_USERPASS and MYSQL_P the flag may still be the first
-// word of the next line (`\s` before it): that is tried before the newline
-// ends the match.
-const CLI_USERPASS =
-  /(\b(?:curl|wget|http|https|xh|httpie|lftp|ftp)\b[^\n|;&]*?)(?:(\s(?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)["']?[^\s:"'$]+:)(?!\$)([^\s"'`]{3,200})|(?=[\n|;&])|$)/g
+// kept as before. In MYSQL_P the flag may still be the first word of the next
+// line (`\s` before it): that is tried before the newline ends the match.
+//
+// pi-redact: every `-u user:pw` of a curl command is hidden (#20), also on a
+// continuation line. Before, one pattern read a command up to its first flag
+// and ended it at the first line break, and two values stayed visible:
+// - a second flag of the command: in `curl -u host:8080 x -u admin:PW` the
+//   first flag holds a port and is kept, and the read stopped there; in
+//   `curl --user admin:PW --proxy-user proxy:PW2` the proxy password stayed;
+// - a flag on a continuation line, when blanks come before it
+//   (`curl https://a \` and then `    -u admin:PW`).
+// Now scrubUserPass reads a command once, from its name (CLI_USERPASS_CMD) to
+// its end, and hides the value of each flag (CLI_USERPASS) on the way. A
+// command ends at a `|`, `;` or `&`, or at a line break. It goes on past a
+// line break that has a backslash right before it, and, as before, past one
+// that has a flag with a value right after it. All that was hidden before is
+// still hidden, and a value with no `:`, a variable and a `host:port` are
+// kept as before. The command is read by a loop over its characters and not
+// by a pattern: a pattern that repeats a group once per backslash runs out of
+// stack on a line of a few million of them. CLI_USERPASS is tried where a `-`
+// follows (the `y` flag: at that place only), so a long line is still read
+// once.
+const CLI_USERPASS_CMD = /\b(?:curl|wget|http|https|xh|httpie|lftp|ftp)\b/g
+const CLI_USERPASS = /(\s(?:-u|-U|--user|--proxy-user)(?:[ \t]+|=)["']?[^\s:"'$]+:)(?!\$)([^\s"'`]{3,200})/y
 const MYSQL_P =
   /(\b(?:mysql(?:dump|admin|import|sh|check|slap|binlog)?|mariadb(?:-dump|-admin)?)\b[^\n|;&]*?)(?:(\s-p)(?!\$)([^\s`-][^\s`]{2,200})|(?=[\n|;&])|$)/g
 const PGPASS =
@@ -1120,7 +1139,7 @@ const MAC = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/
 const NETRC =
   /((?:^|\n)[ \t]*(?:machine[ \t]+\S+|default)(?:\s+(?:login|account|port)[ \t]+\S+)*\s+password[ \t]+)(\S{3,200})(?=[ \t]*(?:\r?\n|$)|\s+(?:machine|default|login|account|macdef)\b)/g
 // pi-redact: always matches at its command, so a long line is read once; see
-// CLI_USERPASS.
+// MYSQL_P.
 const GH_SECRET =
   /(\bgh[ \t]+secret[ \t]+set\b[^\n;&|]*?)(?:([ \t](?:-b|--body)(?:[ \t]+|=)(["']?))([^\s"']{3,400})(?=\3)|(?=[\n;&|])|$)/g
 // Short password flags that only mean a password for one command:
@@ -1162,7 +1181,7 @@ const SSH_KEYGEN_PW = /([ \t]-[NP][ \t]+(["']?))(?![$-])([^\s"']{3,200})\2/g
 // user PW`, `rabbitmqctl add_user user PW`.
 const OPENSSL_PASS = /(-pass(?:in|out)?[ \t]+pass:)([^\s"']{3,200})/g
 // pi-redact: always matches at its command, so a long line is read once; see
-// CLI_USERPASS.
+// MYSQL_P.
 const SMB_USER = /(\bsmbclient\b[^\n|;&]*?)(?:([ \t]-U[ \t]+["']?[^\s%"']+%)([^\s"']{3,200})|(?=[\n|;&])|$)/g
 const HTPASSWD = /(\bhtpasswd[ \t]+-[a-zA-Z]*b[a-zA-Z]*[ \t]+(?:-[a-zA-Z]+[ \t]+)*\S+[ \t]+\S+[ \t]+)(["']?)([^\s"']{3,200})\2/g
 // pi-redact: not after a dot, so prose about a ".NET user" is left.
@@ -1580,6 +1599,54 @@ function urlParamSecret(raw: string, cfg: Config): boolean {
   return entropy(v) >= cfg.contextMinEntropy
 }
 
+// pi-redact: hides the value after every `-u user:`, `-U user:`,
+// `--user user:` and `--proxy-user user:` of a curl, wget, httpie, lftp or ftp
+// command (#20), also on its continuation lines; see CLI_USERPASS. Each
+// character of a command is read once, and a text with no value to hide is
+// not copied.
+function scrubUserPass(text: string, cfg: Config): string {
+  let out = ''
+  let done = 0
+  CLI_USERPASS_CMD.lastIndex = 0
+  while (CLI_USERPASS_CMD.test(text)) {
+    let i = CLI_USERPASS_CMD.lastIndex
+    for (; i < text.length; i++) {
+      const c = text.charCodeAt(i)
+      if (c === 124 || c === 59 || c === 38) break // `|`, `;`, `&`: the command ends
+      // A backslash right before a line break (LF or CR LF): the command goes
+      // on, on the next line. `i` moves to the LF, which may start a flag.
+      let goesOn = false
+      if (c === 92) {
+        const next = text.charCodeAt(i + 1)
+        if (next === 10) i += 1
+        else if (next === 13 && text.charCodeAt(i + 2) === 10) i += 2
+        else continue
+        goesOn = true
+      }
+      if (text.charCodeAt(i + 1) === 45) {
+        // A `-` is next: a flag with a value, when a blank or a line break is
+        // here. A port alone (`-u host:8080`) is no password.
+        CLI_USERPASS.lastIndex = i
+        const flag = CLI_USERPASS.exec(text)
+        if (flag !== null) {
+          const v = flag[2]!
+          if (!DIGITS_ONLY.test(v)) {
+            out += text.slice(done, i) + pairOut(cfg, flag[1]!, v)
+            done = CLI_USERPASS.lastIndex
+          }
+          // The command goes on after the value.
+          i = CLI_USERPASS.lastIndex - 1
+          continue
+        }
+      }
+      if (c === 10 && !goesOn) break // a line break: the command ends
+    }
+    // The command names inside a command are not read again.
+    CLI_USERPASS_CMD.lastIndex = i
+  }
+  return done === 0 ? text : out + text.slice(done)
+}
+
 function scrubCommandLines(text: string, cfg: Config): string {
   let out = text
   // pi-redact: storepass and keypass added, and the same two after `src` or
@@ -1593,20 +1660,18 @@ function scrubCommandLines(text: string, cfg: Config): string {
     })
   }
   if (/\s-(?:u|U|-user|-proxy-user)\b/.test(out)) {
-    // pi-redact: a match with no value is a command that has no flag, and is
-    // put back as it was; see CLI_USERPASS.
-    out = out.replace(CLI_USERPASS, (m, cmd: string, flag?: string, v?: string) =>
-      v === undefined || DIGITS_ONLY.test(v) ? m : pairOut(cfg, cmd + (flag ?? ''), v),
-    )
+    // pi-redact: every flag of a command, also on its continuation lines;
+    // see CLI_USERPASS.
+    out = scrubUserPass(out, cfg)
   }
-  // pi-redact: a match with no value is put back; see CLI_USERPASS.
+  // pi-redact: a match with no value is put back; see MYSQL_P.
   if (/mysql|mariadb/.test(out)) {
     out = out.replace(MYSQL_P, (m, cmd: string, flag?: string, v?: string) => (v === undefined ? m : pairOut(cfg, cmd + (flag ?? ''), v)))
   }
   // pi-redact: a MAC address alone on a line has the five fields of a .pgpass line.
   if (out.includes(':')) out = out.replace(PGPASS, (m, head: string, v: string) => (MAC.test(m) ? m : pairOut(cfg, head, v)))
   if (out.includes('password')) out = out.replace(NETRC, (_m, head: string, v: string) => pairOut(cfg, head, v))
-  // pi-redact: a match with no value is put back; see CLI_USERPASS.
+  // pi-redact: a match with no value is put back; see MYSQL_P.
   if (out.includes('gh')) {
     out = out.replace(GH_SECRET, (m, cmd: string, flag?: string, _q?: string, v?: string) => (v === undefined ? m : pairOut(cfg, cmd + (flag ?? ''), v)))
   }
@@ -1622,7 +1687,7 @@ function scrubCommandLines(text: string, cfg: Config): string {
     out = out.replace(SSH_KEYGEN, (cmd) => cmd.replace(SSH_KEYGEN_PW, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q)))
   }
   if (out.includes('pass:')) out = out.replace(OPENSSL_PASS, (_m, head: string, v: string) => pairOut(cfg, head, v))
-  // pi-redact: a match with no value is put back; see CLI_USERPASS.
+  // pi-redact: a match with no value is put back; see MYSQL_P.
   if (out.includes('smbclient')) {
     out = out.replace(SMB_USER, (m, cmd: string, flag?: string, v?: string) => (v === undefined ? m : pairOut(cfg, cmd + (flag ?? ''), v)))
   }
