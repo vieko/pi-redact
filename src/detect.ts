@@ -1606,8 +1606,29 @@ function slashedSecret(run: string, named: boolean, cfg: Config): boolean {
 
 // -------------------------------------------------------------- the passes
 
+// pi-redact: the length of the start of a placeholder at the end of `value`
+// (`...[REDACTED-SEC`), or 0. A pattern's length bound can cut a value inside
+// a placeholder an earlier scrub put there; minted whole, the value would
+// keep half a placeholder and restore to the placeholder text.
+const TAG_HEADS = ['SECRET', 'EMAIL', 'IP', 'LITERAL'].map((k) => `[REDACTED-${k}-`)
+export function cutTagLength(value: string): number {
+  const at = value.lastIndexOf('[')
+  if (at < 0 || value.length - at > 26) return 0
+  const s = value.slice(at)
+  for (const h of TAG_HEADS) {
+    if (s.length <= h.length ? h.startsWith(s) : s.startsWith(h) && /^[0-9a-f]{0,8}$/.test(s.slice(h.length))) return s.length
+  }
+  return 0
+}
+
 // Mints `value` unless it is already a placeholder, allowed, or a stand-in.
 function pairOut(cfg: Config, head: string, value: string, tail = ''): string {
+  // pi-redact: a value cut inside a placeholder gives the cut part back to the text
+  const cut = cutTagLength(value)
+  if (cut) {
+    const kept = value.slice(value.length - cut)
+    return cut === value.length ? head + value + tail : pairOut(cfg, head, value.slice(0, -cut), kept + tail)
+  }
   if (WHOLE_TAG.test(value) || cfg.allow.has(value) || isStandIn(value)) return head + value + tail
   return head + mintByKey(value) + tail // pi-redact: was mint('SECRET', value)
 }
