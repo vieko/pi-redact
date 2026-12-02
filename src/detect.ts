@@ -1180,10 +1180,16 @@ const OPENSSL_PASS = /(-pass(?:in|out)?[ \t]+pass:)([^\s"']{3,200})/g
 // pi-redact: always matches at its command, so a long line is read once; see
 // CLI_USERPASS.
 const SMB_USER = /(\bsmbclient\b[^\n|;&]*?)(?:([ \t]-U[ \t]+["']?[^\s%"']+%)([^\s"']{3,200})|(?=[\n|;&])|$)/g
-const HTPASSWD = /(\bhtpasswd[ \t]+-[a-zA-Z]*b[a-zA-Z]*[ \t]+(?:-[a-zA-Z]+[ \t]+)*\S+[ \t]+\S+[ \t]+)(["']?)([^\s"']{3,200})\2/g
+// pi-redact: in HTPASSWD, NET_USER and RABBIT_USER the quote that opens the
+// value is now in group 1 (#20), as in CLI_FLAG. It stood outside it, and was
+// dropped from the text: `net user alice "sunflower" /add` came back as
+// `net user alice <placeholder>" /add`, and did not restore to the input.
+const HTPASSWD = /(\bhtpasswd[ \t]+-[a-zA-Z]*b[a-zA-Z]*[ \t]+(?:-[a-zA-Z]+[ \t]+)*\S+[ \t]+\S+[ \t]+(["']?))([^\s"']{3,200})\2/g
 // pi-redact: not after a dot, so prose about a ".NET user" is left.
-const NET_USER = /((?<!\.)\bnet[ \t]+user[ \t]+(?:"[^"\n]{1,64}"|\S+)[ \t]+)(["']?)((?!\/)[^\s"'*]{3,200})\2/gi
-const RABBIT_USER = /(\brabbitmqctl[ \t]+(?:add_user|change_password)[ \t]+\S+[ \t]+)(["']?)([^\s"']{3,200})\2/g
+// pi-redact: the opening quote is in group 1, see HTPASSWD.
+const NET_USER = /((?<!\.)\bnet[ \t]+user[ \t]+(?:"[^"\n]{1,64}"|\S+)[ \t]+(["']?))((?!\/)[^\s"'*]{3,200})\2/gi
+// pi-redact: the opening quote is in group 1, see HTPASSWD.
+const RABBIT_USER = /(\brabbitmqctl[ \t]+(?:add_user|change_password)[ \t]+\S+[ \t]+(["']?))([^\s"']{3,200})\2/g
 
 // Cookies: every value in a Cookie header, curl -b, or cookies.txt.
 const COOKIE = /((?:^|["'\s])(?:(?:set-)?cookie["']?[ \t]*:|-b|--cookie)[ \t]*["']?)([^"'\n]*)/gim
