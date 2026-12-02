@@ -30,11 +30,17 @@ Then on npmjs.com: **@vieko/pi-redact** -> Settings -> **Trusted Publisher**
 
 ```bash
 npm version <patch|minor|major> --no-git-tag-version
+npm run notice fold    # notice.d/*.md -> NOTICE
 npm run check
-git commit -am "chore: vX.Y.Z" && git push
+git add -A NOTICE notice.d && git commit -am "chore: vX.Y.Z" && git push
 git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z
 gh run watch
 ```
+
+Each PR adds its NOTICE line(s) as `notice.d/<branch>.md` (see
+`notice.d/README`), so parallel PRs do not conflict in NOTICE; the fold puts
+them at the end of the `src/detect.ts` list, in the order they were added.
+The workflow fails a tag whose commit still has entries in `notice.d`.
 
 The tag must equal `package.json`'s version; the workflow checks. If the
 version is already on the registry (a manual publish), the workflow skips

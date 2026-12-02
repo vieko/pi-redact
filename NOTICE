@@ -55,3 +55,6 @@ In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)
 
 Otherwise the vendored tests only had their import paths changed.
+
+In the repository, changes not yet released are in notice.d/ until the
+release folds them into this file.

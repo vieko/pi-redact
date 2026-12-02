@@ -34,6 +34,8 @@ jobs:
       - run: npm run check
         env:
           REDACT_PERF_LIMIT_MS: 10000
+      # Guard: every notice.d entry is folded into NOTICE before it ships.
+      - run: node tools/notice.ts empty
       # Guard: the tag must match the package version we are about to publish.
       - name: Verify tag matches package version
         run: |

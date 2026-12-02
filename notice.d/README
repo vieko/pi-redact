@@ -1,0 +1,10 @@
+One file per change for the NOTICE list of local changes in src/detect.ts.
+
+A PR that changes src/detect.ts adds notice.d/<branch>.md with its line(s)
+and does not edit NOTICE. Format: the first line starts with "- ", a
+continuation line starts with two blanks, no blank lines. Example:
+
+- hide `password: x` after a quote (#20)
+
+The release folds these files into NOTICE (node tools/notice.ts fold) in its
+chore: vX.Y.Z commit; see docs/releasing.md. Check: node tools/notice.ts check
