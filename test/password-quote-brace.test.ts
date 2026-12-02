@@ -353,15 +353,14 @@ test("another key after a brace is kept", () => {
 });
 
 // Not covered, on purpose (see the pull request): `[` and `(` open code more
-// often than data, and a plain name before the brace that closes a list has
-// been read as code since #24.
-test("a key after `[` or `(`, and a plain name later in a list, are kept as before", () => {
+// often than data. A key later in a brace map is judged as the first key is,
+// see test/brace-list.test.ts.
+test("a key after `[` or `(`, and a name in code later in a list, are kept as before", () => {
 	kept(`[password: ${word()}]`);
 	kept(`[password: ${word()}, user: x]`);
 	kept(`(password: ${word()})`);
 	kept("login(password: pass, user: name)");
 	kept("(password: string, user: string) => {");
-	kept(`{user: x, password: ${word()}}`);
 	kept("const body = { user: name, password: pass }");
 });
 
