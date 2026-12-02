@@ -892,6 +892,8 @@ const STRONG_LINE = new RegExp(
 // pi-redact: the same keys later on a line, as an item of a `,` or `;` list
 // (`user: deploy, password: x`). The value is one word that ends the line or
 // the item; a bracket that closes the list is not part of it.
+// pi-redact: blanks may stand before that bracket (`{ user: u, password: x }`,
+// #20), after a value that does not end in a bracket itself.
 // pi-redact: the value does not end before the `]` that closes a placeholder
 // (#20; NOT_IN_TAG). A value that was hidden in an earlier scrub is a
 // placeholder by the time this pattern reads the text (rehideKnown runs
@@ -905,7 +907,7 @@ const STRONG_LINE = new RegExp(
 // ends in one (`x-[REDACTED-...]`) is hidden as one value.
 const NOT_IN_TAG = String.raw`(?!\](?<=\[REDACTED-(?:SECRET|EMAIL|IP|LITERAL)-[0-9a-f]{8}\]))`
 const LIST_PASSWORD = new RegExp(
-  String.raw`([,;][ \t]*([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*:[ \t]*)([^\s"'#;,][^\s"';,]{2,199}?)${NOT_IN_TAG}(?=([)}\]]{0,8})[ \t]*(?:([,;])|\r?$))`,
+  String.raw`([,;][ \t]*([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*:[ \t]*)([^\s"'#;,][^\s"';,]{2,199}?)${NOT_IN_TAG}(?=(?:(?<![)}\]])[ \t]{1,40})?([)}\]]{0,8})[ \t]*(?:([,;])|\r?$))`,
   'gim',
 )
 // pi-redact: the same keys at the start of a line, with more text after the
@@ -1001,6 +1003,22 @@ const BRACE_PASSWORD = new RegExp(
 const CODE_NAME = new RegExp(
   String.raw`^[@:]?(?:[A-Za-z_]*(?:_|[a-z][A-Z])[A-Za-z_]*|[A-Z]+)$|^[@:][A-Za-z]+$|\?[.?]|^(?:${SHORT_PW}|hash|hashed|digest|value|val|key|credential|input|plain)$`,
 )
+// pi-redact: what keeps a value later in a list (#20). A plain name
+// before a `,`, `;` or a closing bracket is code (`{ user: u, password: pw }`,
+// `login(user, password: pass)`). Inside a brace map on the line
+// (`{user: u, password: x}`) the value is judged as BRACE_PASSWORD judges the
+// first key: a name in code (CODE_NAME) and the brace of a destructuring are
+// kept, a plain word (`sunflower`) or a word with a digit is hidden. A `(` or
+// `[` after the brace is code, and so is a `;` before the key (a type,
+// `{ user: string; password: Hash }`): there the old rule holds.
+const PLAIN_NAME = /^[A-Za-z_$][\w$.]*$/
+function listCodeValue(sep: string, v: string, offset: number, whole: string): boolean {
+  const seg = whole.slice(whole.lastIndexOf('\n', offset - 1) + 1, offset)
+  const open = seg.lastIndexOf('{')
+  const inMap = open >= 0 && seg.lastIndexOf('}') < open && seg.charAt(open - 1) !== '$' && !/[(\[]/.test(seg.slice(open))
+  if (!inMap || sep === ';') return PLAIN_NAME.test(v)
+  return CODE_NAME.test(v) || DECLARATION.test(seg.slice(Math.max(0, open - 16), open).trimEnd())
+}
 // pi-redact: a comment after a value (#20): a `#` or `//` after a blank.
 // With no blank before it, the `#` is part of the value (`abc#123`).
 const COMMENT = String.raw`[ \t]+(?:#|\/\/)`
@@ -1846,8 +1864,8 @@ function scrubAssignments(text: string, cfg: Config): string {
     out = out.replace(STRONG_LINE, (_m, head: string, key: string, v: string) => value(head, key, v))
     // pi-redact: a name before `,`, `;` or a closing bracket is code
     // (`{ user: u, password: pw }`), as `password: pw,` is on a line.
-    if (holds(out, ',', ';')) out = out.replace(LIST_PASSWORD, (m, head: string, key: string, v: string, close: string, sep?: string) =>
-      (close || sep) && /^[A-Za-z_$][\w$.]*$/.test(v) ? m : value(head, key, v),
+    if (holds(out, ',', ';')) out = out.replace(LIST_PASSWORD, (m, head: string, key: string, v: string, close: string, sep: string | undefined, offset: number, whole: string) =>
+      (close || sep) && listCodeValue(head.charAt(0), v, offset, whole) ? m : value(head, key, v), // pi-redact: was a plain name alone, see listCodeValue
     )
     // pi-redact: three more places for the key (#20): the start of a line
     // with more text after the value, after a word, and right after a quote.
@@ -1891,7 +1909,7 @@ function scrubAssignments(text: string, cfg: Config): string {
       if (/[(\[{]/.test(v)) return m
       const close = /[)}\]]{1,8}$/.exec(v.slice(3))?.[0] ?? ''
       const core = v.slice(0, v.length - close.length)
-      return close && /^[A-Za-z_$][\w$.]*$/.test(core) ? m : value(head, key, core, close)
+      return close && listCodeValue(whole.slice(0, offset).trimEnd().slice(-1), core, offset, whole) ? m : value(head, key, core, close) // pi-redact: see listCodeValue
     })
     // pi-redact: a word in `_` marks after a bold label (#20) is Markdown
     // italic, so it is prose too: `**Password:** _redacted_`.
