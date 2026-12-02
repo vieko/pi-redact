@@ -48,6 +48,7 @@ Local changes in src/detect.ts are marked with "pi-redact:" comments:
 - keep the opening quote of a quoted password after `net user`, `htpasswd -b` and `rabbitmqctl add_user` / `change_password` (#20): `net user alice "x" /add` came back as `net user alice <placeholder>" /add`, with the quote dropped from the text, and did not restore
 - hide `db_pass=x # comment` later on a line (#20; MID_COMMENT_ASSIGN): `key=value` under a password-like key (`secret=`, `db_pass=`, `client_secret=`, `api_key=`, ...) after a word, a `,` or a `;` and before a `#` or `//` comment, with no blank beside the `=`; `password=` and `passwd=` were hidden there already
 - hide every `-u user:pw` / `--user user:pw` of a curl command (#20; scrubUserPass, CLI_USERPASS), also on a continuation line: a later flag (`curl -u host:8080 x -u admin:pw`, `--user a:pw --proxy-user b:pw`) and a flag on an indented line after a backslash stayed visible; a command is still read once, and a value with no `:` or a `host:port` is kept as before
+- hide a password in two more places (#20): bare after a quoted key (`echo 'password=x' > f`, `curl -d "password=x&user=u"`, `echo 'DB_PASS=x' >> .env`; QUOTE_BARE), and after an opening brace (`{password: x, user: u}`, `{ password: x }`, `{password=x}`; BRACE_PASSWORD), where a name in code is kept (`{ password: pass }`, `{ apiKey: resolvedKey }`); a quoted key stays on screen beside its placeholder (KEY_AND_TAG)
 
 In test/detect.vendor.mts:
 - the 5 s timing limit can be raised with REDACT_PERF_LIMIT_MS (CI uses 10 s)
