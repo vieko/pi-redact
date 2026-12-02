@@ -1166,7 +1166,40 @@ const OPENSSL_PASS = /(-pass(?:in|out)?[ \t]+pass:)([^\s"']{3,200})/g
 const SMB_USER = /(\bsmbclient\b[^\n|;&]*?)(?:([ \t]-U[ \t]+["']?[^\s%"']+%)([^\s"']{3,200})|(?=[\n|;&])|$)/g
 const HTPASSWD = /(\bhtpasswd[ \t]+-[a-zA-Z]*b[a-zA-Z]*[ \t]+(?:-[a-zA-Z]+[ \t]+)*\S+[ \t]+\S+[ \t]+)(["']?)([^\s"']{3,200})\2/g
 // pi-redact: not after a dot, so prose about a ".NET user" is left.
-const NET_USER = /((?<!\.)\bnet[ \t]+user[ \t]+(?:"[^"\n]{1,64}"|\S+)[ \t]+)(["']?)((?!\/)[^\s"'*]{3,200})\2/gi
+// pi-redact: the quote that opens the value is now in group 1 (#20), as in
+// CLI_FLAG. It stood outside it, and was dropped from the text: `net user
+// alice "sunflower" /add` came back as `net user alice <placeholder>" /add`.
+const NET_USER = /((?<!\.)\bnet[ \t]+user[ \t]+(?:"[^"\n]{1,64}"|\S+)[ \t]+(["']?))((?!\/)[^\s"'*]{3,200})\2/gi
+// pi-redact: the word after `net user <name>` is not always a password (#20):
+// `Net user growth was strong` had `was` hidden. A word in quotes, or one that
+// is more than a plain word (a digit, a symbol, a capital inside: `hunter2`;
+// or a quote or `*` right after it, where NET_USER cut it), is hidden wherever
+// it stands, as before. A plain word (lowercase, Capitalised or CAPITALS, with
+// at most one closing `.,;:!?)` after it) is hidden only when the line reads
+// as a command:
+// - an option follows it (`/add`, `/domain`; not a path such as `/var/log`), or
+// - nothing follows it in the command (the end of the line, or a `&`, `|`,
+//   `;`, `)`, `}` or a redirect), and `net` begins a command: it is the first
+//   word of its line or comes after a prompt (`>`, `$`), a `&`, `|`, `;`, `(`,
+//   `{`, a quote or a backtick, and it is not written `Net`, as the first
+//   word of a sentence is.
+// Both patterns are sticky: each is tried once, where the match ends.
+const NET_USER_WORD = /^(?:[A-Z]?[a-z]+|[A-Z]+)[.,;:!?)]?$/
+const NET_USER_OPTION = /[ \t]+\/[A-Za-z]+(?![\w/\\])/y
+const NET_USER_END = /[ \t]*(?:$|[\r\n&|;)}]|\d?>)/y
+const NET_USER_START = new Set(['\n', '\r', '>', '$', '&', '|', ';', '(', '{', '"', "'", '`'])
+// True when the word `v` after the `net user <name>` at `at` is a password.
+// `end` is where the match ends in `text`, after the closing quote if any.
+function isNetUserPassword(text: string, at: number, end: number, quote: string, v: string): boolean {
+  if (quote !== '' || !NET_USER_WORD.test(v) || text[end] === '"' || text[end] === "'" || text[end] === '*') return true
+  NET_USER_OPTION.lastIndex = end
+  if (NET_USER_OPTION.test(text)) return true
+  NET_USER_END.lastIndex = end
+  if (!NET_USER_END.test(text) || text.startsWith('Net', at)) return false
+  let i = at - 1
+  while (i >= 0 && (text[i] === ' ' || text[i] === '\t')) i--
+  return i < 0 || NET_USER_START.has(text[i]!)
+}
 const RABBIT_USER = /(\brabbitmqctl[ \t]+(?:add_user|change_password)[ \t]+\S+[ \t]+)(["']?)([^\s"']{3,200})\2/g
 
 // Cookies: every value in a Cookie header, curl -b, or cookies.txt.
@@ -1627,7 +1660,13 @@ function scrubCommandLines(text: string, cfg: Config): string {
     out = out.replace(SMB_USER, (m, cmd: string, flag?: string, v?: string) => (v === undefined ? m : pairOut(cfg, cmd + (flag ?? ''), v)))
   }
   if (out.includes('htpasswd')) out = out.replace(HTPASSWD, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q))
-  if (/net[ \t]+user/i.test(out)) out = out.replace(NET_USER, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q))
+  // pi-redact: `head` holds the opening quote, and a plain word of prose is
+  // put back (#20); see NET_USER and isNetUserPassword().
+  if (/net[ \t]+user/i.test(out)) {
+    out = out.replace(NET_USER, (m, head: string, q: string, v: string, at: number, all: string) =>
+      isNetUserPassword(all, at, at + m.length, q, v) ? pairOut(cfg, head, v, q) : m,
+    )
+  }
   if (out.includes('rabbitmqctl')) out = out.replace(RABBIT_USER, (_m, head: string, q: string, v: string) => pairOut(cfg, head, v, q))
   return out
 }
