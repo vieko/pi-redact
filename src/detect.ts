@@ -926,6 +926,64 @@ const INNER_QUOTED = new RegExp(
   String.raw`((["'])((?:[A-Za-z0-9._-]*[_.-]|pg)?${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*[:=][ \t]*)(?!\2)(\\?["'])((?:(?!\2)[^\n]){3,200}?(?=${QUOTE_END})|(?:(?!\2)[^\n]){3,200}?)\4`,
   'gi',
 )
+// pi-redact: the same keys right after a quote, with a bare value (#20):
+// `echo 'password=x' > f`, `curl -d "password=x&user=u"`,
+// `echo "DB_PASS=x" >> .env`, `echo 'password: x' >> f`. INNER_QUOTED needs
+// the value in quotes of its own, and KV_PASSWORD a blank or a `,;&?` before
+// the key, so the quote kept the password on screen. One start per quote;
+// the key, the blanks and the value are bounded. The run of key characters
+// is read first and must stand before a `:` or `=`; only then is its end
+// looked back at for a password name, so a string that is not a key costs a
+// few steps. What ends the value, and what is kept, is judged in quoteBare().
+const QUOTE_BARE = new RegExp(
+  String.raw`((["'])([A-Za-z0-9._-]{1,90})(?=[ \t]{0,8}[:=])(?<=${PW_WORD}|["'_.-]${SHORT_PW})[ \t]{0,8}[:=][ \t]{0,8})([^\s"'&;,]{3,200})`,
+  'gi',
+)
+// pi-redact: the key and separator of KV_PASSWORD (#20). After a quote this
+// key takes its value as it does after a blank: the value may end at a blank
+// or at `&`, `;`, `,` (`'password=x&user=u'`). Any other key, a `:` and a
+// separator with blanks take a value that runs to the quote that closes the
+// string, as STRONG_LINE takes one that runs to the end of the line.
+const KV_HEAD = /^["'](?:[A-Za-z0-9._-]*[_.-]|pg)?(?:password|passwd)=$/i
+// pi-redact: a `:` with no blank after it, in a string, is not a key and its
+// value (#20): a sort order (`'password:asc'`), a scope (`"secret:read"`), a
+// kind (`"apiKey:header"`), a flag of its own (`"--password:env"`).
+const GLUED_COLON = /:$/
+// pi-redact: escapes that stand before the closing quote and are not part of
+// the value (#20): the `\` of `\"` in a JSON string, a `\n` in a printf format.
+const TAIL_ESCAPES = /(?:\\+[nrt])*\\*$/
+// pi-redact: what a string holds in place of a value (#20): a format
+// (`'password=%s\n'`), an interpolation (`f"password={pw!r}"`, `#{pw}`,
+// `\(pw)`, a shell command in backticks), a pattern (`grep 'password=.*'`,
+// `"password=(\S+)"`, `'password=[^&]+'`), a bound parameter
+// (`"password=:password"`, `@password`).
+const TEMPLATE_VALUE = /^[%{\\(\[`]|^#\{|^\.[*+]|^[:@][A-Za-z_]+$/
+// pi-redact: the same keys right after an opening brace (#20):
+// `{password: x, user: u}`, `{ password: x }`, `db: {password: x}`, a YAML
+// flow map or a map as Dart prints it, and `{password=x, user=u}`, a map as
+// Java prints it. No other form reads a key after `{`. The value is one word
+// that ends at a `,` or at the closing brace, so `{password: see below}` is
+// left; it holds no bracket, so a call or an index is not cut in two. A `=`
+// has no blank around it: `{ password = input }` is a block of code. Not
+// after `$` (`${PASSWORD:-default}` is a shell expansion). One start per
+// brace, and every repeat before the value is bounded; the key is read as in
+// QUOTE_BARE, the run first and the password name by a look back.
+const BRACE_PASSWORD = new RegExp(
+  String.raw`((?<!\$)\{[ \t]{0,40}([A-Za-z0-9._-]{1,90})(?=[ \t]{0,40}:|=)(?<=${PW_WORD}|[{ \t_.-]${SHORT_PW})(?:[ \t]{0,40}:[ \t]{0,40}|=))([^\s"'#;,(){}\[\]][^\s"';,({}\[]{2,199})(?=[ \t]{0,40}[,}])`,
+  'gi',
+)
+// pi-redact: a value after a brace that is a name in code, not a password
+// (#20). `{ password: x }` is also a JavaScript object, where a bare `x` is a
+// variable. Kept: letters and `_` only with a `_`, a capital after a small
+// letter or capitals only (`resolvedKey`, `hashed_password`, `API_KEY`); a
+// Ruby symbol or instance variable (`:all`, `@password`); an optional chain
+// or a `??`; and a closed list of names for a password in code, the short
+// key names among them (`pass`, `pwd`, `hash`, `value`). One small word that
+// is not on the list (`sunflower`), a capital and small letters (`Sunflower`)
+// and a word with a digit (`hunter2`) are hidden.
+const CODE_NAME = new RegExp(
+  String.raw`^[@:]?(?:[A-Za-z_]*(?:_|[a-z][A-Z])[A-Za-z_]*|[A-Z]+)$|^[@:][A-Za-z]+$|\?[.?]|^(?:${SHORT_PW}|hash|hashed|digest|value|val|key|credential|input|plain)$`,
+)
 // pi-redact: a comment after a value (#20): a `#` or `//` after a blank.
 // With no blank before it, the `#` is part of the value (`abc#123`).
 const COMMENT = String.raw`[ \t]+(?:#|\/\/)`
@@ -1027,6 +1085,9 @@ const KV_PASSWORD = /((?:^|[\s;&?,])-{0,2}(?:[A-Za-z0-9._-]*[_.-]|pg)?(?:passwor
 // the text between two strings (`"0"=20cellpadding=3D"`) is not taken.
 const QUOTED_VALUE = /(?<=^|[\s:=(,[{])(["'])([^\s"'\\/.,;`]{12,128})\1/gm
 const PW_SYMBOL = /[!#$%&*()=+[\]{}<>:?@^~]/
+// pi-redact: a string that ends in a password key, a `=` or `:` and the
+// placeholder of its value (#20): `DB_PASS=[REDACTED-...]`, `a&pwd=[...]`.
+const KEY_AND_TAG = new RegExp(String.raw`(?:${PW_WORD}|${SHORT_PW})[:=]\[REDACTED-SECRET-[0-9a-f]{8}\]$`, 'i')
 
 function looksGenerated(v: string): boolean {
   if (!/[A-Z]/.test(v) || !/[a-z]/.test(v) || !/[0-9]/.test(v) || !PW_SYMBOL.test(v)) return false
@@ -1640,6 +1701,19 @@ function scrubCommandLines(text: string, cfg: Config): string {
 // took about 0.45 s and found nothing.
 const holds = (text: string, a: string, b: string): boolean => text.includes(a) || text.includes(b)
 
+// pi-redact: judges a match of QUOTE_BARE (#20). `next` is the character
+// after the match. The escapes before a closing quote go back outside the
+// value. A value that does not run to the closing quote is taken only after
+// `password=` (KV_HEAD); a `:` needs a blank after it (GLUED_COLON); a
+// format, an interpolation or a pattern is kept (TEMPLATE_VALUE). The value
+// of a `DB_PASS` key is not read as a count or a status, as in ENV_PASS.
+function quoteBare(m: string, head: string, q: string, key: string, raw: string, next: string, value: (head: string, key: string, v: string, tail?: string) => string): string {
+  const closed = next === q
+  const v = closed ? raw.replace(TAIL_ESCAPES, '') : raw
+  if (v.length < 3 || (!closed && !KV_HEAD.test(head)) || GLUED_COLON.test(head) || TEMPLATE_VALUE.test(v)) return m
+  return value(head, ENV_PASS_KEY.test(key) ? '' : key, v, raw.slice(v.length))
+}
+
 function scrubAssignments(text: string, cfg: Config): string {
   let out = text
   // A value under a key that says it is public is left: a publishable key.
@@ -1676,6 +1750,14 @@ function scrubAssignments(text: string, cfg: Config): string {
       PROSE_VALUE.test(v) || DECLARATION.test(whole.slice(Math.max(0, offset - 15), offset + 1)) ? m : value(head, key, v),
     )
     if (holds(out, '"', "'")) out = out.replace(INNER_QUOTED, (_m, head: string, _q: string, key: string, quote: string, v: string) => value(head + quote, key, v, quote))
+    // pi-redact: two more places for the key (#20): right after a quote with
+    // a bare value, and right after an opening brace. After a brace a name
+    // is code (CODE_NAME), and so is the brace of a destructuring
+    // (`const { password: plain, ...rest } = body`).
+    if (holds(out, '"', "'")) out = out.replace(QUOTE_BARE, (m, head: string, q: string, key: string, v: string, offset: number, whole: string) => quoteBare(m, head, q, key, v, whole.charAt(offset + m.length), value))
+    if (out.includes('{')) out = out.replace(BRACE_PASSWORD, (m, head: string, key: string, v: string, offset: number, whole: string) =>
+      CODE_NAME.test(v) || DECLARATION.test(whole.slice(Math.max(0, offset - 16), offset).trimEnd()) ? m : value(head, key, v),
+    )
     // pi-redact: two more places for the key (#20): before a comment, and
     // as a Markdown bold label. After a `:` a prose value is kept, as in the
     // forms above (PROSE_VALUE): `password: required # min 12 chars`. After
@@ -1720,6 +1802,11 @@ function scrubAssignments(text: string, cfg: Config): string {
   if (PW_SYMBOL.test(out)) {
     out = out.replace(QUOTED_VALUE, (m, q: string, v: string, offset: number, whole: string) => {
       if (!looksGenerated(v) || isStandIn(v) || cfg.allow.has(v)) return m
+      // pi-redact: a key and the placeholder of its value (#20, QUOTE_BARE:
+      // `'DB_PASS=[REDACTED-...]'`) were read above. The hex of a placeholder
+      // made such a string look generated, and the key was hidden with it;
+      // `'a&pwd=x'`, read by KV_PASSWORD, lost its key the same way.
+      if (KEY_AND_TAG.test(v)) return m
       // A MIME boundary is random by design and public.
       if (/boundary=$/i.test(whole.slice(Math.max(0, offset - 9), offset))) return m
       return q + mint('SECRET', v) + q
