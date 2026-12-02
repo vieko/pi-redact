@@ -159,8 +159,9 @@ test("a flag at the start of the next line is the command's flag for curl and my
 // 2. The same text is kept as before.
 
 test("the first flag of a command is read, and a later one of the line is kept", () => {
-	const [a, b, c] = [pw(), pw(), pw()];
-	assert.equal(scrub(`curl -u admin:${pw()} host1 -u other:${a}`), `curl -u admin:<T> host1 -u other:${a}`);
+	// Not for curl -u any more: every flag of a curl command is hidden, see
+	// test/curl-user-every.test.ts.
+	const [b, c] = [pw(), pw()];
 	assert.equal(scrub(`mysql -p${pw()} shop -p${b}`), `mysql -p<T> shop -p${b}`);
 	assert.equal(scrub(`smbclient //srv/share -U ray%${pw()} -U kim%${c}`), `smbclient //srv/share -U ray%<T> -U kim%${c}`);
 });
