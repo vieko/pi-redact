@@ -961,6 +961,22 @@ const MID_COMMENT_PASSWORD = new RegExp(
 // pi-redact: a short name with no prefix (#20). After a word it is prose
 // (`first pass: 3.2s # warm`), as in WORD_PASSWORD.
 const BARE_SHORT_KEY = new RegExp(String.raw`^${SHORT_PW}$`, 'i')
+// pi-redact: MID_COMMENT_PASSWORD with `=` (#20): `run with db_pass=x # staging`,
+// `host=pg1 secret=x // old`, `user=deploy, db_pass=x # prod`.
+// COMMENT_PASSWORD reads `=` at the start of a line only, KV_PASSWORD reads
+// `password=` and `passwd=` only, and MID_COMMENT_PASSWORD reads `:` only, so
+// the value under any other key stayed on screen after a word. No blank may
+// stand on either side of the `=`: `the db_pass= line # see docs` is prose,
+// and `secret = other // ...` is code. The key starts as in
+// MID_COMMENT_PASSWORD (one start per run of key characters, the second
+// group empty after a `,` or `;` and unset after a word), and every repeat
+// is bounded. The look ahead asks for the `=` at the end of the run first
+// (a key is at most 97 characters), so a word of prose is read once and not
+// once per key name.
+const MID_COMMENT_ASSIGN = new RegExp(
+  String.raw`((?<=[ \t,;])(?=[A-Za-z0-9._-]{1,100}=)(?:(?<=[,;][ \t]{0,40})()|(?<=[A-Za-z0-9][ \t]{1,40}))([A-Za-z0-9._-]{0,80}${PW_WORD}|(?:[A-Za-z0-9._-]{0,80}[_.-])?${SHORT_PW})=)([^\s"'#;][^\s"';]{2,199})(?=${COMMENT})`,
+  'gi',
+)
 // pi-redact: the same keys as a Markdown bold label (#20): `**password:** x`,
 // `**Password**: x`, `- **db password:** x`, also with `__`. No other form
 // reads a key between the marks. Up to three words may stand before the key
@@ -1722,6 +1738,28 @@ function scrubAssignments(text: string, cfg: Config): string {
     if (out.includes('_PASS')) out = out.replace(ENV_PASS, (_m, head: string, _k: string, v: string) => value(head, '', v))
     if (holds(out, '|', '>')) out = out.replace(BLOCK_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
     if (out.includes('=')) out = out.replace(KV_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
+    // pi-redact: `key=value` later on a line, before a comment (#20). The
+    // value is judged as COMMENT_PASSWORD judges it after `=` at the start of
+    // a line: no prose test, and digits under an upper-case `_PASS` key are a
+    // password. After a word a short name with no prefix is kept
+    // (`pass=10 # of 12`), as in MID_COMMENT_PASSWORD, and so is a value in
+    // round brackets, the parameter of a Ruby setter
+    // (`def secret=(value) # :nodoc:`). After a `,` or `;` the line may be
+    // code (`f(a, secret=value)  # ...`, `def f(self, secret=None):  # ...`),
+    // so a value with an opening bracket and a plain name, or fewer than
+    // three characters, before the bracket that closes the list are kept;
+    // that bracket stays outside the placeholder. This runs after
+    // KV_PASSWORD, so what that took (`password=`, `passwd=`) is a
+    // placeholder by now and stays as it is.
+    if (out.includes('=') && holds(out, '#', '//')) out = out.replace(MID_COMMENT_ASSIGN, (m, head: string, list: string | undefined, key: string, v: string) => {
+      if (v.startsWith('[REDACTED-')) return m
+      const name = ENV_PASS_KEY.test(key) ? '' : key
+      if (list === undefined) return BARE_SHORT_KEY.test(key) || /^\(.*\)$/.test(v) ? m : value(head, name, v)
+      if (/[(\[{]/.test(v)) return m
+      const close = /[)}\]]{1,8}[:,]?$/.exec(v)?.[0] ?? ''
+      const core = v.slice(0, v.length - close.length)
+      return close && (core.length < 3 || /^[A-Za-z_$][\w$.]*$/.test(core)) ? m : value(head, name, core, close)
+    })
   }
   if (PW_SYMBOL.test(out)) {
     out = out.replace(QUOTED_VALUE, (m, q: string, v: string, offset: number, whole: string) => {
