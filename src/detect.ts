@@ -880,15 +880,32 @@ const STRONG_QUOTED = new RegExp(
   'gim',
 )
 // A YAML list item (`- password: x`, compose `- DB_PASS=x`) counts too.
+// pi-redact: the blanks that end the line are looked at and no longer taken
+// into the match (#20; was `[ \t]*$`). They stood outside every group, so
+// the replacement dropped them: `password: x` and two blanks came back with
+// no blanks, hidden or kept, and did not restore to the input. The same
+// change is in APP_PASSWORD, ENV_PASS, BLOCK_PASSWORD and YAML_NAME_VALUE.
 const STRONG_LINE = new RegExp(
-  String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})[ \t]*$`,
+  String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})(?=[ \t]*$)`,
   'gim',
 )
 // pi-redact: the same keys later on a line, as an item of a `,` or `;` list
 // (`user: deploy, password: x`). The value is one word that ends the line or
 // the item; a bracket that closes the list is not part of it.
+// pi-redact: the value does not end before the `]` that closes a placeholder
+// (#20; NOT_IN_TAG). A value that was hidden in an earlier scrub is a
+// placeholder by the time this pattern reads the text (rehideKnown runs
+// first), and its `]` was read as a bracket that closes the list: in
+// `user: deploy, password: [REDACTED-SECRET-1a2b3c4d]` the value was the
+// placeholder without its `]`. That cut text was hidden as a new value, with
+// the `]` left after the new placeholder, and the text restored to the first
+// placeholder and not to the input. So a line of this form restored the
+// first time a scrub met its value and not the second time. Now the `]` is
+// part of the value: a whole placeholder is left as it is, and a value that
+// ends in one (`x-[REDACTED-...]`) is hidden as one value.
+const NOT_IN_TAG = String.raw`(?!\](?<=\[REDACTED-(?:SECRET|EMAIL|IP|LITERAL)-[0-9a-f]{8}\]))`
 const LIST_PASSWORD = new RegExp(
-  String.raw`([,;][ \t]*([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*:[ \t]*)([^\s"'#;,][^\s"';,]{2,199}?)(?=([)}\]]{0,8})[ \t]*(?:([,;])|\r?$))`,
+  String.raw`([,;][ \t]*([A-Za-z0-9._-]*${PW_WORD}|(?:[A-Za-z0-9._-]*[_.-])?${SHORT_PW})[ \t]*:[ \t]*)([^\s"'#;,][^\s"';,]{2,199}?)${NOT_IN_TAG}(?=([)}\]]{0,8})[ \t]*(?:([,;])|\r?$))`,
   'gim',
 )
 // pi-redact: the same keys at the start of a line, with more text after the
@@ -1058,15 +1075,18 @@ const BOLD_PASSWORD = new RegExp(
 // the backticks stay on screen and the value between them is judged.
 const CODE_SPAN = /^`([^`]{3,})`$/
 // `DB_PASS=`: upper case with a separator only, so prose `Pass:` is left.
-const ENV_PASS = /^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?()[A-Z0-9_]*_PASS[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})[ \t]*$/gm
+// pi-redact: the blanks that end the line stay in the text (#20), see STRONG_LINE.
+const ENV_PASS = /^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?()[A-Z0-9_]*_PASS[ \t]*[:=][ \t]*)([^\s"'#;][^\s"';]{2,199})(?=[ \t]*$)/gm
 // A Gmail app password written unquoted: four groups of four letters.
+// pi-redact: the blanks that end the line stay in the text (#20), see STRONG_LINE.
 const APP_PASSWORD = new RegExp(
-  String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?[A-Za-z0-9._-]*${PW_WORD}[ \t]*[:=][ \t]*)([a-z]{4}(?: [a-z]{4}){3})[ \t]*$`,
+  String.raw`^([ \t]*(?:-[ \t]+)?(?:export[ \t]+)?[A-Za-z0-9._-]*${PW_WORD}[ \t]*[:=][ \t]*)([a-z]{4}(?: [a-z]{4}){3})(?=[ \t]*$)`,
   'gim',
 )
 // The line after a YAML block indicator: `password: |` then the value.
+// pi-redact: the blanks that end the line stay in the text (#20), see STRONG_LINE.
 const BLOCK_PASSWORD = new RegExp(
-  String.raw`^([ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9._-]*${PW_WORD}["']?[ \t]*:[ \t]*[|>][-+]?[0-9]?[ \t]*\r?\n[ \t]+)(\S[^\n]{2,199}?)[ \t]*(?=\r?$)`,
+  String.raw`^([ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9._-]*${PW_WORD}["']?[ \t]*:[ \t]*[|>][-+]?[0-9]?[ \t]*\r?\n[ \t]+)(\S[^\n]{2,199}?)(?=[ \t]*\r?$)`,
   'gim',
 )
 // SQL: `CREATE USER x WITH PASSWORD '...'`, MySQL `IDENTIFIED BY '...'`.
@@ -1085,8 +1105,10 @@ const TF_OUTPUT = new RegExp(
 // Kubernetes env entry. The name decides; the value sits apart from it.
 const JSON_NAME_VALUE = /("name"\s*:\s*"([^"\n]{1,100})"\s*,\s*"value"\s*:\s*")((?:[^"\\\n]|\\.){3,400})"/g
 const JSON_VALUE_NAME = /("value"\s*:\s*")((?:[^"\\\n]|\\.){3,400})("\s*,\s*"name"\s*:\s*"([^"\n]{1,100})")/g
+// pi-redact: the blanks that end the `value:` line stay in the text (#20),
+// see STRONG_LINE: `value: MASTER` and two blanks came back with no blanks.
 const YAML_NAME_VALUE =
-  /^([ \t]*)(-[ \t]+name:[ \t]*["']?([\w.-]{1,100})["']?[ \t]*\r?\n\1[ \t]+value:[ \t]*(["']?))([^\n"']{3,200}?)\4[ \t]*(?=\r?$)/gm
+  /^([ \t]*)(-[ \t]+name:[ \t]*["']?([\w.-]{1,100})["']?[ \t]*\r?\n\1[ \t]+value:[ \t]*(["']?))([^\n"']{3,200}?)\4(?=[ \t]*\r?$)/gm
 const PW_NAME = new RegExp(String.raw`^[\w.-]*${PW_WORD}$|^(?:[\w.-]*[_.-])?${SHORT_PW}$`, 'i')
 // SQL: an INSERT whose column list names a key or a password.
 const SQL_INSERT = /\bINSERT[ \t]+INTO[ \t]+[\w."`[\]]{1,100}[ \t]*\(([^()\n]{1,1000})\)\s*VALUES\s*/gi
